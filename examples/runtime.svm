@@ -1,0 +1,31 @@
+svm 1
+module app
+import support.sum 1
+import support.fail 1
+
+func main 0 1
+    push 1
+    alloc
+    store 0       # local 0 holds the array reference
+
+    load 0
+    push 0
+    push 5
+    call support.sum
+    hstore
+    load 0
+    push 0
+    hload
+    write         # 15
+
+    try 17        # catches an exception from support.fail
+    push 42
+    call support.fail
+    endtry
+    jmp 18
+    write         # instruction 17: 42
+    load 0        # instruction 18
+    free
+    push 0
+    ret
+end

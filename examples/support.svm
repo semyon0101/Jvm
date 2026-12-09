@@ -1,0 +1,29 @@
+svm 1
+module support
+export sum
+export fail
+
+func sum 1 1
+    load 0
+    jz 9
+    load 0
+    load 0
+    push 1
+    sub
+    call sum
+    add
+    ret
+    push 0        # instruction 9: base case
+    ret
+end
+
+func fail 1 1
+    load 0
+    call raise
+    ret
+end
+
+func raise 1 1
+    load 0
+    throw
+end

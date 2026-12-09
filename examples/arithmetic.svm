@@ -1,0 +1,16 @@
+svm 1
+module arithmetic
+func main 0 0
+
+push 7
+push 6
+mul
+push 5
+div
+write
+push 42
+push 5
+mod
+write
+halt
+end

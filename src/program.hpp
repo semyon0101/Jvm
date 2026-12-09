@@ -1,0 +1,90 @@
+#pragma once
+
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <iosfwd>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace svm {
+
+using Word = std::int64_t;
+
+enum class Opcode {
+    Push, Load, Store,
+    Add, Sub, Mul, Div, Mod,
+    Eq, Ne, Lt, Le, Gt, Ge,
+    Jmp, Jz, Read, Write, Halt,
+    Call, Ret, Alloc, Free, Hload, Hstore, Hlen, Try, Endtry, Throw,
+};
+
+struct Instruction {
+    Opcode opcode;
+    Word operand;
+    std::size_t line;
+    std::optional<std::size_t> scope = std::nullopt;
+};
+
+struct Function {
+    std::string name;
+    std::string source;
+    std::size_t line;
+    std::size_t arity;
+    std::size_t local_count;
+    std::vector<Instruction> code;
+};
+
+struct ModuleSource {
+    std::string_view path;
+    std::istream& stream;
+};
+
+class Program {
+public:
+    const std::vector<Function>& functions() const { return functions_; }
+    std::size_t entry() const { return entry_; }
+
+private:
+    friend Program load_program(std::span<const ModuleSource> sources);
+    friend Program load_program_files(std::span<const char* const> paths);
+    Program(std::vector<Function> functions, std::size_t entry)
+        : functions_(std::move(functions)), entry_(entry) {}
+
+    std::vector<Function> functions_;
+    std::size_t entry_;
+};
+
+inline std::optional<Word> parse_word(std::string_view token) {
+    Word value{};
+    const auto end = token.data() + token.size();
+    const auto [next, error] = std::from_chars(token.data(), end, value);
+    if (error == std::errc{} && next == end) {
+        return value;
+    }
+    return std::nullopt;
+}
+
+inline std::string location(std::string_view source, std::size_t line) {
+    std::string prefix(source);
+    if (!prefix.empty()) {
+        prefix += ':';
+    }
+    return prefix + std::to_string(line);
+}
+
+[[noreturn]] inline void fail(std::string_view source, std::size_t line, std::string_view message) {
+    throw std::runtime_error(location(source, line) + ": " + std::string(message));
+}
+
+Program load_program(std::istream& source);
+Program load_program(std::span<const ModuleSource> sources);
+Program load_program_files(std::span<const char* const> paths);
+int run(const Program& program, std::istream& input, std::ostream& output);
+
+}  // namespace svm

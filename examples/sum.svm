@@ -1,0 +1,25 @@
+svm 1
+module sum
+func main 0 2
+
+read 17      # 0: n, or print zero on EOF
+store 0
+push 0
+store 1      # sum = 0
+load 0       # 4: while n > 0
+push 0
+gt
+jz 17
+load 1
+load 0
+add
+store 1
+load 0
+push 1
+sub
+store 0
+jmp 4
+load 1       # 17: print sum
+write
+halt
+end
