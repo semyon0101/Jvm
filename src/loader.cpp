@@ -11,7 +11,7 @@
 namespace svm {
 namespace {
 
-enum class Operand { None, Value, Local, Target, Symbol, FieldName };
+enum class Operand { None, Value, Local, Target, Symbol, MemberName };
 
 struct InstructionSpec {
     std::string_view name;
@@ -29,8 +29,9 @@ constexpr InstructionSpec instructions[] = {
     {"jmp", Opcode::Jmp, Operand::Target}, {"jz", Opcode::Jz, Operand::Target},
     {"read", Opcode::Read, Operand::Target}, {"write", Opcode::Write}, {"halt", Opcode::Halt},
     {"call", Opcode::Call, Operand::Symbol}, {"ret", Opcode::Ret},
-    {"getfield", Opcode::GetField, Operand::FieldName},
-    {"putfield", Opcode::PutField, Operand::FieldName},
+    {"invoke", Opcode::Invoke, Operand::MemberName},
+    {"getfield", Opcode::GetField, Operand::MemberName},
+    {"putfield", Opcode::PutField, Operand::MemberName},
     {"new", Opcode::New, Operand::Symbol},
     {"alloc", Opcode::Alloc}, {"free", Opcode::Free}, {"hlen", Opcode::Hlen},
     {"hload", Opcode::Hload}, {"hstore", Opcode::Hstore},
@@ -159,9 +160,10 @@ void read_instruction(Reader& reader, ParsedFunction& function) {
         if (reader.tokens.size() != 1) {
             reader.error("'" + name + "' expects no operand");
         }
-    } else if (spec->operand == Operand::FieldName) {
+    } else if (spec->operand == Operand::MemberName) {
         if (reader.tokens.size() != 2 || !qualified(reader.tokens[1])) {
-            reader.error("'" + name + "' expects CLASS.FIELD");
+            const auto format = spec->opcode == Opcode::Invoke ? "CLASS.METHOD" : "CLASS.FIELD";
+            reader.error("'" + name + "' expects " + format);
         }
         function.references.push_back({function.body.code.size(), reader.tokens[1]});
     } else if (spec->operand == Operand::Symbol) {
@@ -350,6 +352,7 @@ struct LinkedProgram {
     std::vector<Function> functions;
     std::vector<Class> classes;
     std::vector<FieldRef> field_refs;
+    std::vector<MethodRef> method_refs;
     std::size_t entry;
 };
 
@@ -364,6 +367,7 @@ LinkedProgram link(std::vector<Module> modules) {
 
     std::vector<Class> classes;
     std::vector<FieldRef> field_refs;
+    std::vector<MethodRef> method_refs;
     std::map<std::string, std::size_t> class_indices;
     for (auto& module : modules) {
         if (!module_names.insert(module.name).second) {
@@ -457,6 +461,17 @@ LinkedProgram link(std::vector<Module> modules) {
                     continue;
                 }
 
+                if (instruction.opcode == Opcode::Invoke) {
+                    const auto& methods = classes[type->second].methods;
+                    const auto method = std::ranges::find(methods, ref.symbol.substr(dot + 1), &Method::name);
+                    if (method == methods.end()) {
+                        fail(module.source, instruction.line, "undefined method '" + ref.symbol + "'");
+                    }
+                    instruction.operand = static_cast<Word>(method_refs.size());
+                    method_refs.push_back({type->second, method->function_index});
+                    continue;
+                }
+
                 const auto& fields = classes[type->second].fields;
                 const auto field = std::ranges::find(fields, ref.symbol.substr(dot + 1), &Field::name);
                 if (field == fields.end()) {
@@ -469,7 +484,7 @@ LinkedProgram link(std::vector<Module> modules) {
         }
     }
 
-    return {std::move(functions), std::move(classes), std::move(field_refs), entry->second};
+    return {std::move(functions), std::move(classes), std::move(field_refs), std::move(method_refs), entry->second};
 }
 
 }  // namespace
@@ -487,7 +502,7 @@ Program load_program(std::span<const ModuleSource> sources) {
     }
     auto linked = link(std::move(modules));
     return Program(std::move(linked.functions), std::move(linked.classes),
-                   std::move(linked.field_refs), linked.entry);
+                   std::move(linked.field_refs), std::move(linked.method_refs), linked.entry);
 }
 
 Program load_program_files(std::span<const char* const> paths) {
@@ -502,7 +517,7 @@ Program load_program_files(std::span<const char* const> paths) {
     }
     auto linked = link(std::move(modules));
     return Program(std::move(linked.functions), std::move(linked.classes),
-                   std::move(linked.field_refs), linked.entry);
+                   std::move(linked.field_refs), std::move(linked.method_refs), linked.entry);
 }
 
 }  // namespace svm

@@ -546,3 +546,144 @@ func access 1 1
         }
     }
 }
+
+TEST_CASE("Invoke passes the receiver and ordered arguments and preserves the caller stack", "[runtime]") {
+    std::ostringstream out;
+    CHECK(run_source(R"(svm 1
+module app
+class Box
+field value
+method difference subtract
+end
+func subtract 3 3
+load 0
+load 1
+load 2
+sub
+putfield Box.value
+load 0
+getfield Box.value
+ret
+end
+func main 0 2
+new Box
+store 0
+new Box
+store 1
+push 100
+load 1
+push 19
+push 7
+invoke Box.difference
+write
+write
+load 0
+getfield Box.value
+write
+load 1
+getfield Box.value
+write
+load 0
+free
+load 1
+free
+halt
+end
+)", out) == 0);
+    CHECK(out.str() == "12\n100\n0\n12\n");
+}
+
+TEST_CASE("Nested invokes resolve same-named methods by class", "[runtime]") {
+    std::ostringstream out;
+    CHECK(run_source(R"(svm 1
+module app
+class A
+method read first
+method twice double_read
+end
+class B
+method read second
+end
+func first 1 1
+push 3
+ret
+end
+func second 1 1
+push 9
+ret
+end
+func double_read 1 1
+load 0
+invoke A.read
+push 2
+mul
+ret
+end
+func main 0 0
+new A
+invoke A.twice
+write
+new B
+invoke B.read
+write
+halt
+end
+)", out) == 0);
+    CHECK(out.str() == "6\n9\n");
+}
+
+TEST_CASE("Caller catches invoke receiver faults and exceptions from the method", "[runtime]") {
+    struct Case {
+        const char* setup;
+        const char* expected;
+    };
+    const Case cases[] = {
+        {"push 1\nstore 0\n", "-4\n"},
+        {"push 1\nalloc\nstore 0\n", "-4\n"},
+        {"new Other\nstore 0\n", "-4\n"},
+        {"new Box\nstore 0\nload 0\nfree\n", "-3\n"},
+        {"new Box\nstore 0\n", "42\n"},
+    };
+    for (const auto& test : cases) {
+        CAPTURE(test.setup);
+        const std::string source = std::string(R"(svm 1
+module app
+class Box
+method fail raise
+end
+class Other
+method fail raise
+end
+func raise 2 2
+load 1
+throw
+end
+func main 0 1
+)") + test.setup + R"(load 0
+call check
+write
+halt
+end
+func check 1 1
+try 6
+load 0
+push 42
+invoke Box.fail
+endtry
+halt
+ret
+end
+)";
+        std::ostringstream out;
+        CHECK(run_source(source.c_str(), out) == 0);
+        CHECK(out.str() == test.expected);
+    }
+}
+
+TEST_CASE("Invoke reports missing operands just like call", "[runtime]") {
+    std::ostringstream out;
+    CHECK_THROWS_WITH(run_source("svm 1\nmodule app\nclass Box\nmethod set update\nend\n"
+                                 "func update 2 2\nload 1\nret\nend\nfunc main 0 0\n"
+                                 "new Box\ninvoke Box.set\nhalt\nend\n", out),
+                      "12: not enough operands for call to 'app.update'");
+}

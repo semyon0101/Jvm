@@ -369,3 +369,28 @@ TEST_CASE("An imported function cannot implement a local method", "[loader]") {
     CHECK_THROWS_WITH(svm::load_program(sources),
                       "app.svm:5: undefined local function 'run' for method 'go'");
 }
+
+TEST_CASE("Invoke resolves the local class and method function", "[loader]") {
+    const auto program = load("svm 1\nmodule app\nfunc main 0 0\nnew Box\ninvoke Box.read\nhalt\nend\n"
+                              "class Box\nmethod read fetch\nend\nfunc fetch 1 1\nload 0\nret\nend\n");
+    const auto& instruction = program.functions().at(program.entry()).code.at(1);
+    REQUIRE(instruction.opcode == svm::Opcode::Invoke);
+    const auto& ref = program.method_refs().at(static_cast<std::size_t>(instruction.operand));
+    CHECK(program.classes().at(ref.class_index).name == "app.Box");
+    CHECK(program.functions().at(ref.function_index).name == "app.fetch");
+}
+
+TEST_CASE("Loader checks invoke operands even after halt", "[loader]") {
+    const auto parse = [](const std::string& name) {
+        std::istringstream app("svm 1\nmodule app\nclass Box\nend\nfunc main 0 0\nhalt\ninvoke " + name + "\nend\n");
+        std::istringstream lib("svm 1\nmodule lib\nclass Remote\nmethod read fetch\nend\n"
+                               "func fetch 1 1\nload 0\nret\nend\n");
+        const svm::ModuleSource sources[] = {{"app.svm", app}, {"lib.svm", lib}};
+        return svm::load_program(sources);
+    };
+    CHECK_THROWS_WITH(parse("Missing.read"), "app.svm:7: undefined class 'Missing'");
+    CHECK_THROWS_WITH(parse("Box.read"), "app.svm:7: undefined method 'Box.read'");
+    CHECK_THROWS_WITH(parse("Remote.read"), "app.svm:7: undefined class 'Remote'");
+    CHECK_THROWS_WITH(parse("read"), "app.svm:7: 'invoke' expects CLASS.METHOD");
+    CHECK_THROWS_WITH(parse("lib.Remote.read"), "app.svm:7: 'invoke' expects CLASS.METHOD");
+}

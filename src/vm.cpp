@@ -113,6 +113,12 @@ public:
         return cells[static_cast<std::size_t>(index)];
     }
 
+    void check_receiver(Value value, std::size_t class_index) {
+        if (block(value).class_id != class_index) {
+            throw Fault{FaultCode::InvalidType, "expected an object of the specified class"};
+        }
+    }
+
     Value& field(Value value, const FieldRef& ref) {
         auto& object = block(value);
         if (object.class_id != ref.class_index) {
@@ -197,13 +203,17 @@ Word binary_result(Opcode opcode, Value left, Value right) {
     }
 }
 
-void call(std::vector<Frame>& frames, const Function& target, const Site& site) {
+void call(std::vector<Frame>& frames, const Function& target, const Site& site,
+          Heap& heap, std::optional<std::size_t> receiver_class = std::nullopt) {
     auto& operands = frames.back().operands;
     if (target.arity > operands.size()) {
         site.error("not enough operands for call to '" + target.name + "'");
     }
-    Frame callee(target);
     const auto arguments = std::span(operands).last(target.arity);
+    if (receiver_class) {
+        heap.check_receiver(arguments.front(), *receiver_class);
+    }
+    Frame callee(target);
     std::ranges::copy(arguments, callee.locals.begin());
     operands.resize(operands.size() - target.arity);
     frames.push_back(std::move(callee));
@@ -311,8 +321,13 @@ int run(const Program& program, std::istream& input, std::ostream& output) {
                 case Opcode::Halt:
                     return 0;
                 case Opcode::Call:
-                    call(frames, functions[index()], site);
+                    call(frames, functions[index()], site, heap);
                     break;
+                case Opcode::Invoke: {
+                    const auto& method = program.method_refs()[index()];
+                    call(frames, functions[method.function_index], site, heap, method.class_index);
+                    break;
+                }
                 case Opcode::Ret: {
                     const auto result = pop();
                     if (frames.size() == 1) {

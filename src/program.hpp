@@ -21,7 +21,7 @@ enum class Opcode {
     Add, Sub, Mul, Div, Mod,
     Eq, Ne, Lt, Le, Gt, Ge,
     Jmp, Jz, Read, Write, Halt,
-    Call, Ret, Alloc, New, GetField, PutField, Free, Hload, Hstore, Hlen, Try, Endtry, Throw,
+    Call, Invoke, Ret, Alloc, New, GetField, PutField, Free, Hload, Hstore, Hlen, Try, Endtry, Throw,
 };
 
 struct Instruction {
@@ -60,6 +60,11 @@ struct FieldRef {
     std::size_t field_index;
 };
 
+struct MethodRef {
+    std::size_t class_index;
+    std::size_t function_index;
+};
+
 struct ModuleSource {
     std::string_view path;
     std::istream& stream;
@@ -70,19 +75,21 @@ public:
     const std::vector<Function>& functions() const { return functions_; }
     const std::vector<Class>& classes() const { return classes_; }
     const std::vector<FieldRef>& field_refs() const { return field_refs_; }
+    const std::vector<MethodRef>& method_refs() const { return method_refs_; }
     std::size_t entry() const { return entry_; }
 
 private:
     friend Program load_program(std::span<const ModuleSource> sources);
     friend Program load_program_files(std::span<const char* const> paths);
     Program(std::vector<Function> functions, std::vector<Class> classes,
-            std::vector<FieldRef> field_refs, std::size_t entry)
+            std::vector<FieldRef> field_refs, std::vector<MethodRef> method_refs, std::size_t entry)
         : functions_(std::move(functions)), classes_(std::move(classes)),
-          field_refs_(std::move(field_refs)), entry_(entry) {}
+          field_refs_(std::move(field_refs)), method_refs_(std::move(method_refs)), entry_(entry) {}
 
     std::vector<Function> functions_;
     std::vector<Class> classes_;
     std::vector<FieldRef> field_refs_;
+    std::vector<MethodRef> method_refs_;
     std::size_t entry_;
 };
 
