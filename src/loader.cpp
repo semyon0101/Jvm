@@ -113,6 +113,7 @@ struct Module {
     std::vector<Declaration> imports;
     std::vector<Declaration> exports;
     std::vector<ParsedFunction> functions;
+    std::vector<Class> classes;
 };
 
 bool name_start(char ch) {
@@ -236,6 +237,38 @@ ParsedFunction read_function(Reader& reader, const Module& module) {
     fail(module.source, reader.line + 1, "expected 'end' after function '" + function.body.name + "'");
 }
 
+Class read_class(Reader& reader, const Module& module) {
+    if (reader.tokens.size() != 2 || !identifier(reader.tokens[1])) {
+        reader.error("expected 'class NAME'");
+    }
+    Class type{module.name + "." + reader.tokens[1], {}, {}};
+    std::set<std::string> fields;
+    while (reader.next()) {
+        const auto& directive = reader.tokens[0];
+        if (directive == "end") {
+            if (reader.tokens.size() != 1) {
+                reader.error("'end' expects no operand");
+            }
+            return type;
+        }
+        if (directive == "method") {
+            reader.error("method declarations are not supported yet");
+        }
+        if (directive != "field") {
+            reader.error("expected 'field NAME' or 'end' in class '" + type.name + "'");
+        }
+        if (reader.tokens.size() != 2 || !identifier(reader.tokens[1])) {
+            reader.error("expected 'field NAME'");
+        }
+        const auto& name = reader.tokens[1];
+        if (!fields.insert(name).second) {
+            reader.error("duplicate field '" + name + "' in class '" + type.name + "'");
+        }
+        type.fields.push_back({name});
+    }
+    fail(module.source, reader.line + 1, "expected 'end' after class '" + type.name + "'");
+}
+
 Module read_module(const ModuleSource& source) {
     Reader reader{source, 0, {}};
     reader.require("svm");
@@ -246,11 +279,19 @@ Module read_module(const ModuleSource& source) {
     if (!identifier(reader.tokens[1])) {
         reader.error("invalid module name '" + reader.tokens[1] + "'");
     }
-    Module module{std::string(source.path), reader.tokens[1], reader.line, {}, {}, {}};
+    Module module{std::string(source.path), reader.tokens[1], reader.line, {}, {}, {}, {}};
+    std::set<std::string> class_names;
     while (reader.next()) {
         const auto& directive = reader.tokens[0];
         if (directive == "func") {
             module.functions.push_back(read_function(reader, module));
+        } else if (directive == "class") {
+            const auto line = reader.line;
+            auto type = read_class(reader, module);
+            if (!class_names.insert(type.name).second) {
+                fail(module.source, line, "duplicate class '" + type.name + "'");
+            }
+            module.classes.push_back(std::move(type));
         } else if (directive == "import") {
             if (reader.tokens.size() != 3 || !qualified(reader.tokens[1])) {
                 reader.error("expected 'import MODULE.FUNCTION ARGS'");
@@ -289,10 +330,12 @@ LinkedProgram link(std::vector<Module> modules) {
     std::map<std::string, ExportedFunction> exports;
     std::vector<Function> functions;
 
+    std::vector<Class> classes;
     for (auto& module : modules) {
         if (!module_names.insert(module.name).second) {
             fail(module.source, module.name_line, "duplicate module '" + module.name + "'");
         }
+        std::ranges::move(module.classes, std::back_inserter(classes));
         FunctionIndex locals;
         for (auto& function : module.functions) {
             const auto& qualified_name = function.body.name;
@@ -354,7 +397,7 @@ LinkedProgram link(std::vector<Module> modules) {
         }
     }
 
-    return {std::move(functions), {}, entry->second};
+    return {std::move(functions), std::move(classes), entry->second};
 }
 
 }  // namespace

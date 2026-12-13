@@ -200,3 +200,56 @@ end
     svm::run(program, in, out);
     CHECK(out.str() == "1\n1\n1\n1\n0\n1\n");
 }
+
+TEST_CASE("Loader preserves field order in a class", "[loader]") {
+    const auto program = load("svm 1\nmodule demo\nclass Point\nfield y\nfield x\nend\n"
+                              "func main 0 0\nhalt\nend\n");
+    REQUIRE(program.classes().size() == 1);
+    const auto& point = program.classes().front();
+    CHECK(point.name == "demo.Point");
+    REQUIRE(point.fields.size() == 2);
+    CHECK(point.fields[0].name == "y");
+    CHECK(point.fields[1].name == "x");
+    CHECK(point.methods.empty());
+}
+
+TEST_CASE("Loader rejects duplicate classes in one module", "[loader]") {
+    CHECK_THROWS_WITH(load("svm 1\nmodule demo\nclass Point\nend\nclass Point\nend\n"),
+                      "5: duplicate class 'demo.Point'");
+}
+
+TEST_CASE("Loader rejects duplicate fields in one class", "[loader]") {
+    CHECK_THROWS_WITH(load("svm 1\nmodule demo\nclass Point\nfield x\nfield x\nend\n"),
+                      "5: duplicate field 'x' in class 'demo.Point'");
+}
+
+TEST_CASE("Loader rejects invalid class and field names", "[loader]") {
+    CHECK_THROWS_WITH(load("svm 1\nmodule demo\nclass 1Point\nend\n"), "3: expected 'class NAME'");
+    CHECK_THROWS_WITH(load("svm 1\nmodule demo\nclass Point\nfield x.y\nend\n"),
+                      "4: expected 'field NAME'");
+}
+
+TEST_CASE("Loader requires end after a class", "[loader]") {
+    CHECK_THROWS_WITH(load("svm 1\nmodule demo\nclass Point\nfield x\n"),
+                      "5: expected 'end' after class 'demo.Point'");
+}
+
+TEST_CASE("Loader reports unsupported method declarations", "[loader]") {
+    CHECK_THROWS_WITH(load("svm 1\nmodule demo\nclass Point\nmethod move shift\nend\n"),
+                      "4: method declarations are not supported yet");
+}
+
+TEST_CASE("Classes with the same name in different modules stay separate", "[loader]") {
+    std::istringstream app("svm 1\nmodule app\nfunc main 0 0\nhalt\nend\nclass Point\nfield x\nend\n");
+    std::istringstream lib("svm 1\nmodule lib\nclass Point\nfield y\nend\n");
+    const svm::ModuleSource sources[] = {{"app.svm", app}, {"lib.svm", lib}};
+    const auto program = svm::load_program(sources);
+    const auto& classes = program.classes();
+    REQUIRE(classes.size() == 2);
+    CHECK(classes[0].name == "app.Point");
+    CHECK(classes[1].name == "lib.Point");
+    REQUIRE(classes[0].fields.size() == 1);
+    REQUIRE(classes[1].fields.size() == 1);
+    CHECK(classes[0].fields[0].name == "x");
+    CHECK(classes[1].fields[0].name == "y");
+}
