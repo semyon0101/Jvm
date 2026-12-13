@@ -11,7 +11,7 @@
 namespace svm {
 namespace {
 
-enum class Operand { None, Value, Local, Target, Symbol };
+enum class Operand { None, Value, Local, Target, Symbol, FieldName };
 
 struct InstructionSpec {
     std::string_view name;
@@ -29,6 +29,8 @@ constexpr InstructionSpec instructions[] = {
     {"jmp", Opcode::Jmp, Operand::Target}, {"jz", Opcode::Jz, Operand::Target},
     {"read", Opcode::Read, Operand::Target}, {"write", Opcode::Write}, {"halt", Opcode::Halt},
     {"call", Opcode::Call, Operand::Symbol}, {"ret", Opcode::Ret},
+    {"getfield", Opcode::GetField, Operand::FieldName},
+    {"putfield", Opcode::PutField, Operand::FieldName},
     {"new", Opcode::New, Operand::Symbol},
     {"alloc", Opcode::Alloc}, {"free", Opcode::Free}, {"hlen", Opcode::Hlen},
     {"hload", Opcode::Hload}, {"hstore", Opcode::Hstore},
@@ -145,6 +147,11 @@ void read_instruction(Reader& reader, ParsedFunction& function) {
         if (reader.tokens.size() != 1) {
             reader.error("'" + name + "' expects no operand");
         }
+    } else if (spec->operand == Operand::FieldName) {
+        if (reader.tokens.size() != 2 || !qualified(reader.tokens[1])) {
+            reader.error("'" + name + "' expects CLASS.FIELD");
+        }
+        function.references.push_back({function.body.code.size(), reader.tokens[1]});
     } else if (spec->operand == Operand::Symbol) {
         const bool is_class = spec->opcode == Opcode::New;
         if (reader.tokens.size() != 2 || (!identifier(reader.tokens[1])
@@ -321,6 +328,7 @@ struct ExportedFunction {
 struct LinkedProgram {
     std::vector<Function> functions;
     std::vector<Class> classes;
+    std::vector<FieldRef> field_refs;
     std::size_t entry;
 };
 
@@ -334,6 +342,7 @@ LinkedProgram link(std::vector<Module> modules) {
     std::vector<Function> functions;
 
     std::vector<Class> classes;
+    std::vector<FieldRef> field_refs;
     std::map<std::string, std::size_t> class_indices;
     for (auto& module : modules) {
         if (!module_names.insert(module.name).second) {
@@ -393,23 +402,40 @@ LinkedProgram link(std::vector<Module> modules) {
         for (const auto& function : module.functions) {
             for (const auto& ref : function.references) {
                 auto& instruction = functions[index].code[ref.instruction];
-                const bool is_class = instruction.opcode == Opcode::New;
-                const auto& table = is_class ? class_indices
-                    : (qualified(ref.symbol) ? imports : local_indices[module_id]);
-                const auto target = table.find(is_class ? module.name + "." + ref.symbol : ref.symbol);
-                if (target == table.end()) {
-                    if (is_class) {
-                        fail(module.source, instruction.line, "undefined class '" + ref.symbol + "'");
+                if (instruction.opcode == Opcode::Call) {
+                    const auto& table = qualified(ref.symbol) ? imports : local_indices[module_id];
+                    const auto target = table.find(ref.symbol);
+                    if (target == table.end()) {
+                        fail(module.source, instruction.line, "undefined function '" + ref.symbol + "'");
                     }
-                    fail(module.source, instruction.line, "undefined function '" + ref.symbol + "'");
+                    instruction.operand = static_cast<Word>(target->second);
+                    continue;
                 }
-                instruction.operand = static_cast<Word>(target->second);
+
+                const auto dot = ref.symbol.find('.');
+                const auto class_name = ref.symbol.substr(0, dot);
+                const auto type = class_indices.find(module.name + "." + class_name);
+                if (type == class_indices.end()) {
+                    fail(module.source, instruction.line, "undefined class '" + class_name + "'");
+                }
+                if (instruction.opcode == Opcode::New) {
+                    instruction.operand = static_cast<Word>(type->second);
+                    continue;
+                }
+
+                const auto& fields = classes[type->second].fields;
+                const auto field = std::ranges::find(fields, ref.symbol.substr(dot + 1), &Field::name);
+                if (field == fields.end()) {
+                    fail(module.source, instruction.line, "undefined field '" + ref.symbol + "'");
+                }
+                instruction.operand = static_cast<Word>(field_refs.size());
+                field_refs.push_back({type->second, static_cast<std::size_t>(field - fields.begin())});
             }
             ++index;
         }
     }
 
-    return {std::move(functions), std::move(classes), entry->second};
+    return {std::move(functions), std::move(classes), std::move(field_refs), entry->second};
 }
 
 }  // namespace
@@ -426,7 +452,8 @@ Program load_program(std::span<const ModuleSource> sources) {
         modules.push_back(read_module(source));
     }
     auto linked = link(std::move(modules));
-    return Program(std::move(linked.functions), std::move(linked.classes), linked.entry);
+    return Program(std::move(linked.functions), std::move(linked.classes),
+                   std::move(linked.field_refs), linked.entry);
 }
 
 Program load_program_files(std::span<const char* const> paths) {
@@ -440,7 +467,8 @@ Program load_program_files(std::span<const char* const> paths) {
         modules.push_back(read_module({path, stream}));
     }
     auto linked = link(std::move(modules));
-    return Program(std::move(linked.functions), std::move(linked.classes), linked.entry);
+    return Program(std::move(linked.functions), std::move(linked.classes),
+                   std::move(linked.field_refs), linked.entry);
 }
 
 }  // namespace svm

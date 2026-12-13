@@ -429,3 +429,120 @@ end
 )", out) == 0);
     CHECK(out.str() == "-4\n-4\n-4\n-3\n");
 }
+
+TEST_CASE("Fields start at zero and are independent across fields and instances", "[runtime]") {
+    std::ostringstream out;
+    CHECK(run_source(R"(svm 1
+module app
+func main 0 2
+new Point
+store 0
+new Point
+store 1
+load 0
+getfield Point.x
+write
+load 0
+push 42
+putfield Point.x
+load 0
+push 17
+putfield Point.y
+load 1
+push 8
+putfield Point.x
+load 0
+getfield Point.x
+write
+load 0
+getfield Point.y
+write
+load 1
+getfield Point.x
+write
+load 1
+getfield Point.y
+write
+load 0
+free
+load 1
+free
+halt
+end
+class Point
+field x
+field y
+end
+)", out) == 0);
+    CHECK(out.str() == "0\n42\n17\n8\n0\n");
+}
+
+TEST_CASE("Fields preserve object references", "[runtime]") {
+    std::ostringstream out;
+    CHECK(run_source(R"(svm 1
+module app
+class Item
+end
+class Box
+field item
+end
+func main 0 2
+new Box
+store 0
+new Item
+store 1
+load 0
+load 1
+putfield Box.item
+load 0
+getfield Box.item
+load 1
+eq
+write
+load 0
+free
+load 1
+free
+halt
+end
+)", out) == 0);
+    CHECK(out.str() == "1\n");
+}
+
+TEST_CASE("Field faults are caught by SVM handlers", "[runtime]") {
+    struct Receiver {
+        const char* setup;
+        const char* expected;
+    };
+    const Receiver cases[] = {
+        {"push 1\nstore 0\n", "-4\n"},
+        {"push 1\nalloc\nstore 0\n", "-4\n"},
+        {"new Other\nstore 0\n", "-4\n"},
+        {"new Box\nstore 0\nload 0\nfree\n", "-3\n"},
+    };
+    for (const auto& receiver : cases) {
+        for (const std::string operation : {"getfield", "push 7\nputfield"}) {
+            CAPTURE(receiver.setup, operation);
+            const std::string source = std::string(R"(svm 1
+module app
+class Box
+field value
+end
+class Other
+field value
+end
+func main 0 1
+)") + receiver.setup + R"(load 0
+call access
+write
+halt
+end
+func access 1 1
+)" + (operation == "getfield" ? "try 5\n" : "try 6\n") +
+                "load 0\n" + operation + " Box.value\nendtry\nhalt\nret\nend\n";
+            std::ostringstream out;
+            CHECK(run_source(source.c_str(), out) == 0);
+            CHECK(out.str() == receiver.expected);
+        }
+    }
+}

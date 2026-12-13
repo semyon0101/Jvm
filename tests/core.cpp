@@ -278,3 +278,24 @@ TEST_CASE("New resolves identical class names in the defining module", "[loader]
         CHECK(program.classes().at(index).name == function.name.substr(0, function.name.find('.')) + ".Point");
     }
 }
+
+TEST_CASE("Field names are checked before execution", "[loader]") {
+    for (const std::string op : {"getfield", "putfield"}) {
+        CAPTURE(op);
+        const auto prefix = "svm 1\nmodule app\nclass Box\nfield value\nend\nfunc main 0 0\nhalt\n" + op;
+        CHECK_THROWS_WITH(load(prefix + " Box.missing\nend\n"), "8: undefined field 'Box.missing'");
+        CHECK_THROWS_WITH(load(prefix + " Missing.value\nend\n"), "8: undefined class 'Missing'");
+        CHECK_THROWS_WITH(load(prefix + " value\nend\n"), "8: '" + op + "' expects CLASS.FIELD");
+        CHECK_THROWS_WITH(load(prefix + " lib.Box.value\nend\n"), "8: '" + op + "' expects CLASS.FIELD");
+    }
+}
+
+TEST_CASE("Field instructions cannot use classes from other modules", "[loader]") {
+    for (const std::string op : {"getfield", "putfield"}) {
+        CAPTURE(op);
+        std::istringstream app("svm 1\nmodule app\nfunc main 0 0\n" + op + " Box.value\nhalt\nend\n");
+        std::istringstream lib("svm 1\nmodule lib\nclass Box\nfield value\nend\n");
+        const svm::ModuleSource sources[] = {{"app.svm", app}, {"lib.svm", lib}};
+        CHECK_THROWS_WITH(svm::load_program(sources), "app.svm:4: undefined class 'Box'");
+    }
+}

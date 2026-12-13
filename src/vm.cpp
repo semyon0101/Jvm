@@ -113,6 +113,14 @@ public:
         return cells[static_cast<std::size_t>(index)];
     }
 
+    Value& field(Value value, const FieldRef& ref) {
+        auto& object = block(value);
+        if (object.class_id != ref.class_index) {
+            throw Fault{FaultCode::InvalidType, "expected an object of the specified class"};
+        }
+        return object.cells[ref.field_index];
+    }
+
 private:
     Reference allocate_block(std::optional<std::size_t> class_id, std::size_t size) {
         if (next_id_ == 0) {
@@ -315,6 +323,14 @@ int run(const Program& program, std::istream& input, std::ostream& output) {
                     }
                     frames.pop_back();
                     frames.back().operands.push_back(result);
+                    break;
+                }
+                case Opcode::GetField:
+                    frame.operands.push_back(heap.field(pop(), program.field_refs()[index()]));
+                    break;
+                case Opcode::PutField: {
+                    const auto value = pop();
+                    heap.field(pop(), program.field_refs()[index()]) = value;
                     break;
                 }
                 case Opcode::New: {
