@@ -394,3 +394,40 @@ TEST_CASE("Loader checks invoke operands even after halt", "[loader]") {
     CHECK_THROWS_WITH(parse("read"), "app.svm:7: 'invoke' expects CLASS.METHOD");
     CHECK_THROWS_WITH(parse("lib.Remote.read"), "app.svm:7: 'invoke' expects CLASS.METHOD");
 }
+
+TEST_CASE("Repeated field and method operands reuse linked references", "[loader]") {
+    const auto program = load(R"(svm 1
+module app
+class Box
+field value
+method value read
+end
+func main 0 1
+new Box
+store 0
+load 0
+invoke Box.value
+write
+load 0
+invoke Box.value
+write
+load 0
+free
+halt
+end
+func read 1 1
+load 0
+push 7
+putfield Box.value
+load 0
+getfield Box.value
+ret
+end
+)");
+    REQUIRE(program.field_refs().size() == 1);
+    REQUIRE(program.method_refs().size() == 1);
+    const auto& main = program.functions().at(program.entry());
+    const auto& read = program.functions().at(program.method_refs().front().function_index);
+    CHECK(main.code.at(3).operand == main.code.at(6).operand);
+    CHECK(read.code.at(2).operand == read.code.at(4).operand);
+}

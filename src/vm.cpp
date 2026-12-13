@@ -113,18 +113,16 @@ public:
         return cells[static_cast<std::size_t>(index)];
     }
 
-    void check_receiver(Value value, std::size_t class_index) {
-        if (block(value).class_id != class_index) {
+    HeapBlock& object(Value value, std::size_t class_index) {
+        auto& storage = block(value);
+        if (storage.class_id != class_index) {
             throw Fault{FaultCode::InvalidType, "expected an object of the specified class"};
         }
+        return storage;
     }
 
     Value& field(Value value, const FieldRef& ref) {
-        auto& object = block(value);
-        if (object.class_id != ref.class_index) {
-            throw Fault{FaultCode::InvalidType, "expected an object of the specified class"};
-        }
-        return object.cells[ref.field_index];
+        return object(value, ref.class_index).cells[ref.field_index];
     }
 
 private:
@@ -211,7 +209,7 @@ void call(std::vector<Frame>& frames, const Function& target, const Site& site,
     }
     const auto arguments = std::span(operands).last(target.arity);
     if (receiver_class) {
-        heap.check_receiver(arguments.front(), *receiver_class);
+        heap.object(arguments.front(), *receiver_class);
     }
     Frame callee(target);
     std::ranges::copy(arguments, callee.locals.begin());

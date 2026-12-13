@@ -513,11 +513,12 @@ TEST_CASE("Field faults are caught by SVM handlers", "[runtime]") {
     struct Receiver {
         const char* setup;
         const char* expected;
+        const char* cleanup = "";
     };
     const Receiver cases[] = {
         {"push 1\nstore 0\n", "-4\n"},
-        {"push 1\nalloc\nstore 0\n", "-4\n"},
-        {"new Other\nstore 0\n", "-4\n"},
+        {"push 1\nalloc\nstore 0\n", "-4\n", "load 0\nfree\n"},
+        {"new Other\nstore 0\n", "-4\n", "load 0\nfree\n"},
         {"new Box\nstore 0\nload 0\nfree\n", "-3\n"},
     };
     for (const auto& receiver : cases) {
@@ -535,7 +536,7 @@ func main 0 1
 )") + receiver.setup + R"(load 0
 call access
 write
-halt
+)" + receiver.cleanup + R"(halt
 end
 func access 1 1
 )" + (operation == "getfield" ? "try 5\n" : "try 6\n") +
@@ -619,13 +620,21 @@ push 2
 mul
 ret
 end
-func main 0 0
+func main 0 1
 new A
+store 0
+load 0
 invoke A.twice
 write
+load 0
+free
 new B
+store 0
+load 0
 invoke B.read
 write
+load 0
+free
 halt
 end
 )", out) == 0);
@@ -636,13 +645,14 @@ TEST_CASE("Caller catches invoke receiver faults and exceptions from the method"
     struct Case {
         const char* setup;
         const char* expected;
+        const char* cleanup = "";
     };
     const Case cases[] = {
         {"push 1\nstore 0\n", "-4\n"},
-        {"push 1\nalloc\nstore 0\n", "-4\n"},
-        {"new Other\nstore 0\n", "-4\n"},
+        {"push 1\nalloc\nstore 0\n", "-4\n", "load 0\nfree\n"},
+        {"new Other\nstore 0\n", "-4\n", "load 0\nfree\n"},
         {"new Box\nstore 0\nload 0\nfree\n", "-3\n"},
-        {"new Box\nstore 0\n", "42\n"},
+        {"new Box\nstore 0\n", "42\n", "load 0\nfree\n"},
     };
     for (const auto& test : cases) {
         CAPTURE(test.setup);
@@ -662,7 +672,7 @@ func main 0 1
 )") + test.setup + R"(load 0
 call check
 write
-halt
+)" + test.cleanup + R"(halt
 end
 func check 1 1
 try 6
@@ -684,7 +694,7 @@ TEST_CASE("Invoke reports missing operands just like call", "[runtime]") {
     std::ostringstream out;
     CHECK_THROWS_WITH(run_source("svm 1\nmodule app\nclass Box\nmethod set update\nend\n"
                                  "func update 2 2\nload 1\nret\nend\nfunc main 0 0\n"
-                                 "new Box\ninvoke Box.set\nhalt\nend\n", out),
+                                 "push 1\ninvoke Box.set\nhalt\nend\n", out),
                       "12: not enough operands for call to 'app.update'");
 }
 
@@ -751,4 +761,63 @@ func main 0 2
 end
 )", out) == 0);
     CHECK(out.str() == "0\n42\n");
+}
+
+TEST_CASE("Objects returned by another module keep their defining class", "[runtime]") {
+    std::istringstream app(R"(svm 1
+module app
+import lib.make 0
+class Box
+field value
+method read fetch
+end
+func fetch 1 1
+load 0
+getfield Box.value
+ret
+end
+func main 0 1
+call lib.make
+store 0
+try 7
+load 0
+invoke Box.read
+endtry
+halt
+write
+load 0
+free
+halt
+end
+)");
+    std::istringstream lib(R"(svm 1
+module lib
+export make
+class Box
+field value
+method read fetch
+end
+func fetch 1 1
+load 0
+getfield Box.value
+ret
+end
+func make 0 1
+new Box
+store 0
+load 0
+push 42
+putfield Box.value
+load 0
+invoke Box.read
+write
+load 0
+ret
+end
+)");
+    const svm::ModuleSource sources[] = {{"app.svm", app}, {"lib.svm", lib}};
+    std::istringstream in;
+    std::ostringstream out;
+    CHECK(svm::run(svm::load_program(sources), in, out) == 0);
+    CHECK(out.str() == "42\n-4\n");
 }

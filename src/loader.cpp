@@ -348,6 +348,17 @@ struct ExportedFunction {
     std::size_t arity;
 };
 
+struct MemberIndex {
+    std::size_t target;
+    std::optional<std::size_t> reference;
+};
+
+struct ClassIndex {
+    std::size_t id;
+    std::map<std::string, MemberIndex> fields;
+    std::map<std::string, MemberIndex> methods;
+};
+
 struct LinkedProgram {
     std::vector<Function> functions;
     std::vector<Class> classes;
@@ -368,7 +379,7 @@ LinkedProgram link(std::vector<Module> modules) {
     std::vector<Class> classes;
     std::vector<FieldRef> field_refs;
     std::vector<MethodRef> method_refs;
-    std::map<std::string, std::size_t> class_indices;
+    std::map<std::string, ClassIndex> class_indices;
     for (auto& module : modules) {
         if (!module_names.insert(module.name).second) {
             fail(module.source, module.name_line, "duplicate module '" + module.name + "'");
@@ -396,7 +407,14 @@ LinkedProgram link(std::vector<Module> modules) {
                 }
                 type.methods.push_back({method.name, target->second});
             }
-            class_indices.emplace(type.name, classes.size());
+            ClassIndex members{classes.size(), {}, {}};
+            for (std::size_t i = 0; i < type.fields.size(); ++i) {
+                members.fields.emplace(type.fields[i].name, MemberIndex{i, std::nullopt});
+            }
+            for (const auto& method : type.methods) {
+                members.methods.emplace(method.name, MemberIndex{method.function_index, std::nullopt});
+            }
+            class_indices.emplace(type.name, std::move(members));
             classes.push_back(std::move(type));
         }
         for (const auto& symbol : module.exports) {
@@ -456,29 +474,30 @@ LinkedProgram link(std::vector<Module> modules) {
                 if (type == class_indices.end()) {
                     fail(module.source, instruction.line, "undefined class '" + class_name + "'");
                 }
+                auto& members = type->second;
                 if (instruction.opcode == Opcode::New) {
-                    instruction.operand = static_cast<Word>(type->second);
+                    instruction.operand = static_cast<Word>(members.id);
                     continue;
                 }
 
-                if (instruction.opcode == Opcode::Invoke) {
-                    const auto& methods = classes[type->second].methods;
-                    const auto method = std::ranges::find(methods, ref.symbol.substr(dot + 1), &Method::name);
-                    if (method == methods.end()) {
-                        fail(module.source, instruction.line, "undefined method '" + ref.symbol + "'");
+                const bool invoke = instruction.opcode == Opcode::Invoke;
+                auto& names = invoke ? members.methods : members.fields;
+                const auto member = names.find(ref.symbol.substr(dot + 1));
+                if (member == names.end()) {
+                    const auto kind = invoke ? "method" : "field";
+                    fail(module.source, instruction.line, std::string("undefined ") + kind + " '" + ref.symbol + "'");
+                }
+                auto& resolved = member->second;
+                if (!resolved.reference) {
+                    if (invoke) {
+                        resolved.reference = method_refs.size();
+                        method_refs.push_back({members.id, resolved.target});
+                    } else {
+                        resolved.reference = field_refs.size();
+                        field_refs.push_back({members.id, resolved.target});
                     }
-                    instruction.operand = static_cast<Word>(method_refs.size());
-                    method_refs.push_back({type->second, method->function_index});
-                    continue;
                 }
-
-                const auto& fields = classes[type->second].fields;
-                const auto field = std::ranges::find(fields, ref.symbol.substr(dot + 1), &Field::name);
-                if (field == fields.end()) {
-                    fail(module.source, instruction.line, "undefined field '" + ref.symbol + "'");
-                }
-                instruction.operand = static_cast<Word>(field_refs.size());
-                field_refs.push_back({type->second, static_cast<std::size_t>(field - fields.begin())});
+                instruction.operand = static_cast<Word>(*resolved.reference);
             }
             ++index;
         }
