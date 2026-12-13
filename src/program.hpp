@@ -40,6 +40,21 @@ struct Function {
     std::vector<Instruction> code;
 };
 
+struct Field {
+    std::string name;
+};
+
+struct Method {
+    std::string name;
+    std::size_t function_index;
+};
+
+struct Class {
+    std::string name;
+    std::vector<Field> fields;
+    std::vector<Method> methods;
+};
+
 struct ModuleSource {
     std::string_view path;
     std::istream& stream;
@@ -48,15 +63,17 @@ struct ModuleSource {
 class Program {
 public:
     const std::vector<Function>& functions() const { return functions_; }
+    const std::vector<Class>& classes() const { return classes_; }
     std::size_t entry() const { return entry_; }
 
 private:
     friend Program load_program(std::span<const ModuleSource> sources);
     friend Program load_program_files(std::span<const char* const> paths);
-    Program(std::vector<Function> functions, std::size_t entry)
-        : functions_(std::move(functions)), entry_(entry) {}
+    Program(std::vector<Function> functions, std::vector<Class> classes, std::size_t entry)
+        : functions_(std::move(functions)), classes_(std::move(classes)), entry_(entry) {}
 
     std::vector<Function> functions_;
+    std::vector<Class> classes_;
     std::size_t entry_;
 };
 

@@ -80,6 +80,11 @@ TEST_CASE("CLI prints usage when no program is given", "[cli]") {
     CHECK(err.str() == "Usage: svm <program.svm> [module.svm ...]\n");
 }
 
+TEST_CASE("Program without class declarations has no classes", "[loader]") {
+    const auto program = load("svm 1\nmodule demo\nfunc main 0 0\nhalt\nend\n");
+    CHECK(program.classes().empty());
+}
+
 TEST_CASE("Loader rejects an unsupported format version", "[loader]") {
     CHECK_THROWS_WITH(load("svm 2\nmodule app\nfunc main 0 0\nhalt\nend\n"),
                       "1: unsupported format version: 2");

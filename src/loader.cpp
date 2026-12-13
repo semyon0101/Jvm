@@ -276,6 +276,7 @@ struct ExportedFunction {
 
 struct LinkedProgram {
     std::vector<Function> functions;
+    std::vector<Class> classes;
     std::size_t entry;
 };
 
@@ -353,7 +354,7 @@ LinkedProgram link(std::vector<Module> modules) {
         }
     }
 
-    return {std::move(functions), entry->second};
+    return {std::move(functions), {}, entry->second};
 }
 
 }  // namespace
@@ -370,7 +371,7 @@ Program load_program(std::span<const ModuleSource> sources) {
         modules.push_back(read_module(source));
     }
     auto linked = link(std::move(modules));
-    return Program(std::move(linked.functions), linked.entry);
+    return Program(std::move(linked.functions), std::move(linked.classes), linked.entry);
 }
 
 Program load_program_files(std::span<const char* const> paths) {
@@ -384,7 +385,7 @@ Program load_program_files(std::span<const char* const> paths) {
         modules.push_back(read_module({path, stream}));
     }
     auto linked = link(std::move(modules));
-    return Program(std::move(linked.functions), linked.entry);
+    return Program(std::move(linked.functions), std::move(linked.classes), linked.entry);
 }
 
 }  // namespace svm
