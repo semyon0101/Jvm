@@ -687,3 +687,68 @@ TEST_CASE("Invoke reports missing operands just like call", "[runtime]") {
                                  "new Box\ninvoke Box.set\nhalt\nend\n", out),
                       "12: not enough operands for call to 'app.update'");
 }
+
+TEST_CASE("CLI runs two independent counters from objects.svm", "[runtime]") {
+    const char* args[] = {"svm", "examples/objects.svm"};
+    std::istringstream in;
+    std::ostringstream out;
+    std::ostringstream err;
+    CHECK(svm::run_cli(2, args, in, out, err) == 0);
+    CHECK(out.str() == "10\n20\n15\n20\n");
+    CHECK(err.str().empty());
+}
+
+TEST_CASE("A method reads a linked object's current field value", "[runtime]") {
+    std::ostringstream out;
+    CHECK(run_source(R"(svm 1
+module links
+class Node
+    field value
+    field next
+    method link node_link
+    method nextValue node_next_value
+end
+
+func node_link 2 2
+    load 0
+    load 1
+    putfield Node.next
+    load 0
+    ret
+end
+
+func node_next_value 1 1
+    load 0
+    getfield Node.next
+    getfield Node.value
+    ret
+end
+
+func main 0 2
+    new Node
+    store 0
+    new Node
+    store 1
+    load 0
+    push 7
+    putfield Node.value
+    load 0
+    load 1
+    invoke Node.link
+    invoke Node.nextValue
+    write
+    load 1
+    push 42
+    putfield Node.value
+    load 0
+    invoke Node.nextValue
+    write
+    load 0
+    free
+    load 1
+    free
+    halt
+end
+)", out) == 0);
+    CHECK(out.str() == "0\n42\n");
+}
