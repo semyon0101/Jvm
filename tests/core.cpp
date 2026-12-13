@@ -85,6 +85,24 @@ TEST_CASE("Program without class declarations has no classes", "[loader]") {
     CHECK(program.classes().empty());
 }
 
+TEST_CASE("Loader rejects invalid class hierarchies", "[loader][inheritance]") {
+    const std::string header = "svm 1\nmodule app\n";
+    const std::string main = "func main 0 0\nhalt\nend\n";
+    CHECK_THROWS_WITH(load(header + "class A extends Missing\nend\n" + main),
+                      "3: undefined base class 'app.Missing'");
+    CHECK_THROWS_WITH(load(header + "class A extends B\nend\nclass B extends A\nend\n" + main),
+                      "3: inheritance cycle involving 'app.A'");
+    CHECK_THROWS_WITH(load(header + "class A extends A\nend\n" + main),
+                      "3: inheritance cycle involving 'app.A'");
+    CHECK_THROWS_WITH(load(header + "class A extends B C\nend\n" + main),
+                      "3: expected 'class NAME [extends BASE]'");
+    CHECK_THROWS_WITH(load(header + "class A\nfield value\nend\nclass B extends A\nfield value\nend\n" + main),
+                      "7: field 'value' already exists in a base class");
+    CHECK_THROWS_WITH(load(header + "class A\nmethod read a\nend\nclass B extends A\nmethod read b\nend\n"
+                          "func a 1 1\nload 0\nret\nend\nfunc b 2 2\nload 0\nret\nend\n" + main),
+                      "7: argument count mismatch for override 'app.B.read'");
+}
+
 TEST_CASE("Loader rejects an unsupported format version", "[loader]") {
     CHECK_THROWS_WITH(load("svm 2\nmodule app\nfunc main 0 0\nhalt\nend\n"),
                       "1: unsupported format version: 2");
@@ -224,7 +242,7 @@ TEST_CASE("Loader rejects duplicate fields in one class", "[loader]") {
 }
 
 TEST_CASE("Loader rejects invalid class and field names", "[loader]") {
-    CHECK_THROWS_WITH(load("svm 1\nmodule demo\nclass 1Point\nend\n"), "3: expected 'class NAME'");
+    CHECK_THROWS_WITH(load("svm 1\nmodule demo\nclass 1Point\nend\n"), "3: expected 'class NAME [extends BASE]'");
     CHECK_THROWS_WITH(load("svm 1\nmodule demo\nclass Point\nfield x.y\nend\n"),
                       "4: expected 'field NAME'");
 }
@@ -259,13 +277,13 @@ TEST_CASE("Loader rejects new with an unknown class even after halt", "[loader]"
                       "5: undefined class 'Missing'");
 }
 
-TEST_CASE("New cannot access another module's class", "[loader]") {
+TEST_CASE("New rejects inaccessible foreign classes", "[loader]") {
     std::istringstream app("svm 1\nmodule app\nfunc main 0 0\nnew Point\nhalt\nend\n");
     std::istringstream lib("svm 1\nmodule lib\nclass Point\nend\n");
     const svm::ModuleSource sources[] = {{"app.svm", app}, {"lib.svm", lib}};
     CHECK_THROWS_WITH(svm::load_program(sources), "app.svm:4: undefined class 'Point'");
     CHECK_THROWS_WITH(load("svm 1\nmodule app\nfunc main 0 0\nnew lib.Point\nhalt\nend\n"),
-                      "4: 'new' expects one local class name");
+                      "4: undefined class 'lib.Point'");
 }
 
 TEST_CASE("New resolves identical class names in the defining module", "[loader]") {
@@ -286,7 +304,7 @@ TEST_CASE("Field names are checked before execution", "[loader]") {
         CHECK_THROWS_WITH(load(prefix + " Box.missing\nend\n"), "8: undefined field 'Box.missing'");
         CHECK_THROWS_WITH(load(prefix + " Missing.value\nend\n"), "8: undefined class 'Missing'");
         CHECK_THROWS_WITH(load(prefix + " value\nend\n"), "8: '" + op + "' expects CLASS.FIELD");
-        CHECK_THROWS_WITH(load(prefix + " lib.Box.value\nend\n"), "8: '" + op + "' expects CLASS.FIELD");
+        CHECK_THROWS_WITH(load(prefix + " lib.Box.value\nend\n"), "8: undefined class 'lib.Box'");
     }
 }
 
@@ -370,14 +388,15 @@ TEST_CASE("An imported function cannot implement a local method", "[loader]") {
                       "app.svm:5: undefined local function 'run' for method 'go'");
 }
 
-TEST_CASE("Invoke resolves the local class and method function", "[loader]") {
+TEST_CASE("Invoke resolves the declared class and virtual method slot", "[loader]") {
     const auto program = load("svm 1\nmodule app\nfunc main 0 0\nnew Box\ninvoke Box.read\nhalt\nend\n"
                               "class Box\nmethod read fetch\nend\nfunc fetch 1 1\nload 0\nret\nend\n");
     const auto& instruction = program.functions().at(program.entry()).code.at(1);
     REQUIRE(instruction.opcode == svm::Opcode::Invoke);
     const auto& ref = program.method_refs().at(static_cast<std::size_t>(instruction.operand));
-    CHECK(program.classes().at(ref.class_index).name == "app.Box");
-    CHECK(program.functions().at(ref.function_index).name == "app.fetch");
+    const auto& type = program.classes().at(ref.class_index);
+    CHECK(type.name == "app.Box");
+    CHECK(program.functions().at(type.methods.at(ref.slot).function_index).name == "app.fetch");
 }
 
 TEST_CASE("Loader checks invoke operands even after halt", "[loader]") {
@@ -392,7 +411,7 @@ TEST_CASE("Loader checks invoke operands even after halt", "[loader]") {
     CHECK_THROWS_WITH(parse("Box.read"), "app.svm:7: undefined method 'Box.read'");
     CHECK_THROWS_WITH(parse("Remote.read"), "app.svm:7: undefined class 'Remote'");
     CHECK_THROWS_WITH(parse("read"), "app.svm:7: 'invoke' expects CLASS.METHOD");
-    CHECK_THROWS_WITH(parse("lib.Remote.read"), "app.svm:7: 'invoke' expects CLASS.METHOD");
+    CHECK_THROWS_WITH(parse("lib.Remote.read"), "app.svm:7: undefined class 'lib.Remote'");
 }
 
 TEST_CASE("Repeated field and method operands reuse linked references", "[loader]") {
@@ -427,7 +446,60 @@ end
     REQUIRE(program.field_refs().size() == 1);
     REQUIRE(program.method_refs().size() == 1);
     const auto& main = program.functions().at(program.entry());
-    const auto& read = program.functions().at(program.method_refs().front().function_index);
+    const auto& ref = program.method_refs().front();
+    const auto& read = program.functions().at(program.classes().at(ref.class_index).methods.at(ref.slot).function_index);
     CHECK(main.code.at(3).operand == main.code.at(6).operand);
     CHECK(read.code.at(2).operand == read.code.at(4).operand);
+}
+
+TEST_CASE("Loader rejects a concrete class missing an interface method", "[loader][contracts]") {
+    CHECK_THROWS_WITH(load(R"(svm 1
+module app
+interface I
+method read stub
+end
+class X
+implements I
+end
+func stub 1 1
+push 0
+ret
+end
+func main 0 0
+new X
+is I
+write
+halt
+end
+)"), "6: class 'app.X' has no compatible implementation of 'app.I.read'");
+}
+
+TEST_CASE("Loader checks inherited interface arity and abstract allocation", "[loader][contracts]") {
+    const std::string source = R"(svm 1
+module app
+interface I
+method read stub
+end
+class Base
+abstract
+implements I
+end
+func stub 1 1
+push 0
+ret
+end
+)";
+    CHECK_THROWS_WITH(load(source + R"(class Child extends Base
+method read incompatible
+end
+func incompatible 2 2
+push 0
+ret
+end
+func main 0 0
+halt
+end
+)"), "14: class 'app.Child' has no compatible implementation of 'app.I.read'");
+    CHECK_THROWS_WITH(load(source + "func main 0 0\nnew Base\nhalt\nend\n"),
+                      "15: cannot instantiate an abstract class");
 }
