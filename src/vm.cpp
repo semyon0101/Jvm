@@ -4,6 +4,7 @@
 #include <bit>
 #include <istream>
 #include <limits>
+#include <optional>
 #include <ostream>
 #include <unordered_map>
 #include <variant>
@@ -75,6 +76,11 @@ struct Frame {
     }
 };
 
+struct HeapBlock {
+    std::optional<std::size_t> class_id;  // Empty for arrays.
+    std::vector<Value> cells;
+};
+
 class Heap {
 public:
     Reference allocate(Word length) {
@@ -82,13 +88,11 @@ public:
         if (length < 0 || length > limit) {
             throw Fault{FaultCode::Allocation, "heap allocation size must be between 0 and " + std::to_string(limit)};
         }
-        if (next_id_ == 0) {
-            throw Fault{FaultCode::Allocation, "heap reference space exhausted"};
-        }
-        const Reference reference{next_id_};
-        blocks_.emplace(reference.id, std::vector<Value>(static_cast<std::size_t>(length)));
-        ++next_id_;
-        return reference;
+        return allocate_block(std::nullopt, static_cast<std::size_t>(length));
+    }
+
+    Reference allocate_object(std::size_t class_id, std::size_t field_count) {
+        return allocate_block(class_id, field_count);
     }
 
     void release(Value value) {
@@ -98,11 +102,11 @@ public:
     }
 
     Word length(Value value) {
-        return static_cast<Word>(block(value).size());
+        return static_cast<Word>(array_cells(value).size());
     }
 
     Value& cell(Value value, Word index) {
-        auto& cells = block(value);
+        auto& cells = array_cells(value);
         if (index < 0 || std::cmp_greater_equal(index, cells.size())) {
             throw Fault{FaultCode::HeapIndex, "heap index out of range: " + std::to_string(index)};
         }
@@ -110,6 +114,16 @@ public:
     }
 
 private:
+    Reference allocate_block(std::optional<std::size_t> class_id, std::size_t size) {
+        if (next_id_ == 0) {
+            throw Fault{FaultCode::Allocation, "heap reference space exhausted"};
+        }
+        const Reference reference{next_id_};
+        blocks_.emplace(reference.id, HeapBlock{class_id, std::vector<Value>(size)});
+        ++next_id_;
+        return reference;
+    }
+
     static std::uint64_t reference_id(Value value) {
         if (const auto* reference = std::get_if<Reference>(&value)) {
             return reference->id;
@@ -117,7 +131,7 @@ private:
         throw Fault{FaultCode::InvalidType, "expected a heap reference"};
     }
 
-    std::vector<Value>& block(Value value) {
+    HeapBlock& block(Value value) {
         const auto it = blocks_.find(reference_id(value));
         if (it == blocks_.end()) {
             throw Fault{FaultCode::InvalidReference, "invalid or freed heap reference"};
@@ -125,8 +139,16 @@ private:
         return it->second;
     }
 
+    std::vector<Value>& array_cells(Value value) {
+        auto& storage = block(value);
+        if (storage.class_id.has_value()) {
+            throw Fault{FaultCode::InvalidType, "expected an array"};
+        }
+        return storage.cells;
+    }
+
     std::uint64_t next_id_ = 1;
-    std::unordered_map<std::uint64_t, std::vector<Value>> blocks_;
+    std::unordered_map<std::uint64_t, HeapBlock> blocks_;
 };
 
 Word integer(Value value) {
