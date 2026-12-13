@@ -11,7 +11,7 @@
 namespace svm {
 namespace {
 
-enum class Operand { None, Value, Local, Target, Symbol };
+enum class Operand { None, Value, Local, Target, Symbol, MemberName };
 
 struct InstructionSpec {
     std::string_view name;
@@ -29,6 +29,10 @@ constexpr InstructionSpec instructions[] = {
     {"jmp", Opcode::Jmp, Operand::Target}, {"jz", Opcode::Jz, Operand::Target},
     {"read", Opcode::Read, Operand::Target}, {"write", Opcode::Write}, {"halt", Opcode::Halt},
     {"call", Opcode::Call, Operand::Symbol}, {"ret", Opcode::Ret},
+    {"invoke", Opcode::Invoke, Operand::MemberName},
+    {"getfield", Opcode::GetField, Operand::MemberName},
+    {"putfield", Opcode::PutField, Operand::MemberName},
+    {"new", Opcode::New, Operand::Symbol},
     {"alloc", Opcode::Alloc}, {"free", Opcode::Free}, {"hlen", Opcode::Hlen},
     {"hload", Opcode::Hload}, {"hstore", Opcode::Hstore},
     {"try", Opcode::Try, Operand::Target}, {"endtry", Opcode::Endtry}, {"throw", Opcode::Throw},
@@ -90,20 +94,32 @@ struct Reader {
     }
 };
 
-struct CallReference {
+struct SymbolReference {
     std::size_t instruction;
     std::string symbol;
 };
 
 struct ParsedFunction {
     Function body;
-    std::vector<CallReference> calls;
+    std::vector<SymbolReference> references;
 };
 
 struct Declaration {
     std::string name;
     std::size_t line;
     std::size_t arity = 0;
+};
+
+struct ParsedMethod {
+    std::string name;
+    std::string function;
+    std::size_t line;
+};
+
+struct ParsedClass {
+    std::string name;
+    std::vector<Field> fields;
+    std::vector<ParsedMethod> methods;
 };
 
 struct Module {
@@ -113,6 +129,7 @@ struct Module {
     std::vector<Declaration> imports;
     std::vector<Declaration> exports;
     std::vector<ParsedFunction> functions;
+    std::vector<ParsedClass> classes;
 };
 
 bool name_start(char ch) {
@@ -143,12 +160,20 @@ void read_instruction(Reader& reader, ParsedFunction& function) {
         if (reader.tokens.size() != 1) {
             reader.error("'" + name + "' expects no operand");
         }
-    } else if (spec->operand == Operand::Symbol) {
-        if (reader.tokens.size() != 2
-            || (!identifier(reader.tokens[1]) && !qualified(reader.tokens[1]))) {
-            reader.error("'" + name + "' expects one function name");
+    } else if (spec->operand == Operand::MemberName) {
+        if (reader.tokens.size() != 2 || !qualified(reader.tokens[1])) {
+            const auto format = spec->opcode == Opcode::Invoke ? "CLASS.METHOD" : "CLASS.FIELD";
+            reader.error("'" + name + "' expects " + format);
         }
-        function.calls.push_back({function.body.code.size(), reader.tokens[1]});
+        function.references.push_back({function.body.code.size(), reader.tokens[1]});
+    } else if (spec->operand == Operand::Symbol) {
+        const bool is_class = spec->opcode == Opcode::New;
+        if (reader.tokens.size() != 2 || (!identifier(reader.tokens[1])
+            && (is_class || !qualified(reader.tokens[1])))) {
+            reader.error(is_class ? "'new' expects one local class name"
+                                  : "'call' expects one function name");
+        }
+        function.references.push_back({function.body.code.size(), reader.tokens[1]});
     } else {
         if (reader.tokens.size() != 2) {
             reader.error("'" + name + "' expects one integer operand");
@@ -236,6 +261,47 @@ ParsedFunction read_function(Reader& reader, const Module& module) {
     fail(module.source, reader.line + 1, "expected 'end' after function '" + function.body.name + "'");
 }
 
+ParsedClass read_class(Reader& reader, const Module& module) {
+    if (reader.tokens.size() != 2 || !identifier(reader.tokens[1])) {
+        reader.error("expected 'class NAME'");
+    }
+    ParsedClass type{module.name + "." + reader.tokens[1], {}, {}};
+    std::set<std::string> fields;
+    std::set<std::string> methods;
+    while (reader.next()) {
+        const auto& directive = reader.tokens[0];
+        if (directive == "end") {
+            if (reader.tokens.size() != 1) {
+                reader.error("'end' expects no operand");
+            }
+            return type;
+        }
+        if (directive == "method") {
+            if (reader.tokens.size() != 3 || !identifier(reader.tokens[1]) || !identifier(reader.tokens[2])) {
+                reader.error("expected 'method NAME FUNCTION'");
+            }
+            const auto& name = reader.tokens[1];
+            if (!methods.insert(name).second) {
+                reader.error("duplicate method '" + name + "' in class '" + type.name + "'");
+            }
+            type.methods.push_back({name, reader.tokens[2], reader.line});
+            continue;
+        }
+        if (directive != "field") {
+            reader.error("expected 'field NAME', 'method NAME FUNCTION' or 'end' in class '" + type.name + "'");
+        }
+        if (reader.tokens.size() != 2 || !identifier(reader.tokens[1])) {
+            reader.error("expected 'field NAME'");
+        }
+        const auto& name = reader.tokens[1];
+        if (!fields.insert(name).second) {
+            reader.error("duplicate field '" + name + "' in class '" + type.name + "'");
+        }
+        type.fields.push_back({name});
+    }
+    fail(module.source, reader.line + 1, "expected 'end' after class '" + type.name + "'");
+}
+
 Module read_module(const ModuleSource& source) {
     Reader reader{source, 0, {}};
     reader.require("svm");
@@ -246,11 +312,19 @@ Module read_module(const ModuleSource& source) {
     if (!identifier(reader.tokens[1])) {
         reader.error("invalid module name '" + reader.tokens[1] + "'");
     }
-    Module module{std::string(source.path), reader.tokens[1], reader.line, {}, {}, {}};
+    Module module{std::string(source.path), reader.tokens[1], reader.line, {}, {}, {}, {}};
+    std::set<std::string> class_names;
     while (reader.next()) {
         const auto& directive = reader.tokens[0];
         if (directive == "func") {
             module.functions.push_back(read_function(reader, module));
+        } else if (directive == "class") {
+            const auto line = reader.line;
+            auto type = read_class(reader, module);
+            if (!class_names.insert(type.name).second) {
+                fail(module.source, line, "duplicate class '" + type.name + "'");
+            }
+            module.classes.push_back(std::move(type));
         } else if (directive == "import") {
             if (reader.tokens.size() != 3 || !qualified(reader.tokens[1])) {
                 reader.error("expected 'import MODULE.FUNCTION ARGS'");
@@ -274,8 +348,22 @@ struct ExportedFunction {
     std::size_t arity;
 };
 
+struct MemberIndex {
+    std::size_t target;
+    std::optional<std::size_t> reference;
+};
+
+struct ClassIndex {
+    std::size_t id;
+    std::map<std::string, MemberIndex> fields;
+    std::map<std::string, MemberIndex> methods;
+};
+
 struct LinkedProgram {
     std::vector<Function> functions;
+    std::vector<Class> classes;
+    std::vector<FieldRef> field_refs;
+    std::vector<MethodRef> method_refs;
     std::size_t entry;
 };
 
@@ -288,6 +376,10 @@ LinkedProgram link(std::vector<Module> modules) {
     std::map<std::string, ExportedFunction> exports;
     std::vector<Function> functions;
 
+    std::vector<Class> classes;
+    std::vector<FieldRef> field_refs;
+    std::vector<MethodRef> method_refs;
+    std::map<std::string, ClassIndex> class_indices;
     for (auto& module : modules) {
         if (!module_names.insert(module.name).second) {
             fail(module.source, module.name_line, "duplicate module '" + module.name + "'");
@@ -300,6 +392,30 @@ LinkedProgram link(std::vector<Module> modules) {
                 fail(module.source, function.body.line, "duplicate function '" + qualified_name + "'");
             }
             functions.push_back(std::move(function.body));
+        }
+        for (auto& parsed : module.classes) {
+            Class type{std::move(parsed.name), std::move(parsed.fields), {}};
+            for (const auto& method : parsed.methods) {
+                const auto target = locals.find(method.function);
+                if (target == locals.end()) {
+                    fail(module.source, method.line, "undefined local function '" + method.function
+                         + "' for method '" + method.name + "'");
+                }
+                if (functions[target->second].arity == 0) {
+                    fail(module.source, method.line, "method function '" + method.function
+                         + "' must take an object as its first argument");
+                }
+                type.methods.push_back({method.name, target->second});
+            }
+            ClassIndex members{classes.size(), {}, {}};
+            for (std::size_t i = 0; i < type.fields.size(); ++i) {
+                members.fields.emplace(type.fields[i].name, MemberIndex{i, std::nullopt});
+            }
+            for (const auto& method : type.methods) {
+                members.methods.emplace(method.name, MemberIndex{method.function_index, std::nullopt});
+            }
+            class_indices.emplace(type.name, std::move(members));
+            classes.push_back(std::move(type));
         }
         for (const auto& symbol : module.exports) {
             const auto local = locals.find(symbol.name);
@@ -340,20 +456,54 @@ LinkedProgram link(std::vector<Module> modules) {
             }
         }
         for (const auto& function : module.functions) {
-            for (const auto& call : function.calls) {
-                auto& instruction = functions[index].code[call.instruction];
-                const auto& table = qualified(call.symbol) ? imports : local_indices[module_id];
-                const auto target = table.find(call.symbol);
-                if (target == table.end()) {
-                    fail(module.source, instruction.line, "undefined function '" + call.symbol + "'");
+            for (const auto& ref : function.references) {
+                auto& instruction = functions[index].code[ref.instruction];
+                if (instruction.opcode == Opcode::Call) {
+                    const auto& table = qualified(ref.symbol) ? imports : local_indices[module_id];
+                    const auto target = table.find(ref.symbol);
+                    if (target == table.end()) {
+                        fail(module.source, instruction.line, "undefined function '" + ref.symbol + "'");
+                    }
+                    instruction.operand = static_cast<Word>(target->second);
+                    continue;
                 }
-                instruction.operand = static_cast<Word>(target->second);
+
+                const auto dot = ref.symbol.find('.');
+                const auto class_name = ref.symbol.substr(0, dot);
+                const auto type = class_indices.find(module.name + "." + class_name);
+                if (type == class_indices.end()) {
+                    fail(module.source, instruction.line, "undefined class '" + class_name + "'");
+                }
+                auto& members = type->second;
+                if (instruction.opcode == Opcode::New) {
+                    instruction.operand = static_cast<Word>(members.id);
+                    continue;
+                }
+
+                const bool invoke = instruction.opcode == Opcode::Invoke;
+                auto& names = invoke ? members.methods : members.fields;
+                const auto member = names.find(ref.symbol.substr(dot + 1));
+                if (member == names.end()) {
+                    const auto kind = invoke ? "method" : "field";
+                    fail(module.source, instruction.line, std::string("undefined ") + kind + " '" + ref.symbol + "'");
+                }
+                auto& resolved = member->second;
+                if (!resolved.reference) {
+                    if (invoke) {
+                        resolved.reference = method_refs.size();
+                        method_refs.push_back({members.id, resolved.target});
+                    } else {
+                        resolved.reference = field_refs.size();
+                        field_refs.push_back({members.id, resolved.target});
+                    }
+                }
+                instruction.operand = static_cast<Word>(*resolved.reference);
             }
             ++index;
         }
     }
 
-    return {std::move(functions), entry->second};
+    return {std::move(functions), std::move(classes), std::move(field_refs), std::move(method_refs), entry->second};
 }
 
 }  // namespace
@@ -370,7 +520,8 @@ Program load_program(std::span<const ModuleSource> sources) {
         modules.push_back(read_module(source));
     }
     auto linked = link(std::move(modules));
-    return Program(std::move(linked.functions), linked.entry);
+    return Program(std::move(linked.functions), std::move(linked.classes),
+                   std::move(linked.field_refs), std::move(linked.method_refs), linked.entry);
 }
 
 Program load_program_files(std::span<const char* const> paths) {
@@ -384,7 +535,8 @@ Program load_program_files(std::span<const char* const> paths) {
         modules.push_back(read_module({path, stream}));
     }
     auto linked = link(std::move(modules));
-    return Program(std::move(linked.functions), linked.entry);
+    return Program(std::move(linked.functions), std::move(linked.classes),
+                   std::move(linked.field_refs), std::move(linked.method_refs), linked.entry);
 }
 
 }  // namespace svm

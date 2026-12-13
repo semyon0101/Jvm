@@ -1,0 +1,46 @@
+svm 1
+module objects
+
+class Counter
+    field value
+    method add counter_add
+end
+
+func counter_add 2 2
+    load 0
+    load 0
+    getfield Counter.value
+    load 1
+    add
+    putfield Counter.value
+    load 0
+    getfield Counter.value
+    ret
+end
+
+func main 0 2
+    new Counter
+    store 0
+    new Counter
+    store 1
+    load 0
+    push 10
+    invoke Counter.add
+    write
+    load 1
+    push 20
+    invoke Counter.add
+    write
+    load 0
+    push 5
+    invoke Counter.add
+    write
+    load 1
+    getfield Counter.value
+    write
+    load 0
+    free
+    load 1
+    free
+    halt
+end

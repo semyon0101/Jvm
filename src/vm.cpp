@@ -4,6 +4,7 @@
 #include <bit>
 #include <istream>
 #include <limits>
+#include <optional>
 #include <ostream>
 #include <unordered_map>
 #include <variant>
@@ -75,6 +76,11 @@ struct Frame {
     }
 };
 
+struct HeapBlock {
+    std::optional<std::size_t> class_id;  // Empty for arrays.
+    std::vector<Value> cells;
+};
+
 class Heap {
 public:
     Reference allocate(Word length) {
@@ -82,13 +88,11 @@ public:
         if (length < 0 || length > limit) {
             throw Fault{FaultCode::Allocation, "heap allocation size must be between 0 and " + std::to_string(limit)};
         }
-        if (next_id_ == 0) {
-            throw Fault{FaultCode::Allocation, "heap reference space exhausted"};
-        }
-        const Reference reference{next_id_};
-        blocks_.emplace(reference.id, std::vector<Value>(static_cast<std::size_t>(length)));
-        ++next_id_;
-        return reference;
+        return allocate_block(std::nullopt, static_cast<std::size_t>(length));
+    }
+
+    Reference allocate_object(std::size_t class_id, std::size_t field_count) {
+        return allocate_block(class_id, field_count);
     }
 
     void release(Value value) {
@@ -98,18 +102,40 @@ public:
     }
 
     Word length(Value value) {
-        return static_cast<Word>(block(value).size());
+        return static_cast<Word>(array_cells(value).size());
     }
 
     Value& cell(Value value, Word index) {
-        auto& cells = block(value);
+        auto& cells = array_cells(value);
         if (index < 0 || std::cmp_greater_equal(index, cells.size())) {
             throw Fault{FaultCode::HeapIndex, "heap index out of range: " + std::to_string(index)};
         }
         return cells[static_cast<std::size_t>(index)];
     }
 
+    HeapBlock& object(Value value, std::size_t class_index) {
+        auto& storage = block(value);
+        if (storage.class_id != class_index) {
+            throw Fault{FaultCode::InvalidType, "expected an object of the specified class"};
+        }
+        return storage;
+    }
+
+    Value& field(Value value, const FieldRef& ref) {
+        return object(value, ref.class_index).cells[ref.field_index];
+    }
+
 private:
+    Reference allocate_block(std::optional<std::size_t> class_id, std::size_t size) {
+        if (next_id_ == 0) {
+            throw Fault{FaultCode::Allocation, "heap reference space exhausted"};
+        }
+        const Reference reference{next_id_};
+        blocks_.emplace(reference.id, HeapBlock{class_id, std::vector<Value>(size)});
+        ++next_id_;
+        return reference;
+    }
+
     static std::uint64_t reference_id(Value value) {
         if (const auto* reference = std::get_if<Reference>(&value)) {
             return reference->id;
@@ -117,7 +143,7 @@ private:
         throw Fault{FaultCode::InvalidType, "expected a heap reference"};
     }
 
-    std::vector<Value>& block(Value value) {
+    HeapBlock& block(Value value) {
         const auto it = blocks_.find(reference_id(value));
         if (it == blocks_.end()) {
             throw Fault{FaultCode::InvalidReference, "invalid or freed heap reference"};
@@ -125,8 +151,16 @@ private:
         return it->second;
     }
 
+    std::vector<Value>& array_cells(Value value) {
+        auto& storage = block(value);
+        if (storage.class_id.has_value()) {
+            throw Fault{FaultCode::InvalidType, "expected an array"};
+        }
+        return storage.cells;
+    }
+
     std::uint64_t next_id_ = 1;
-    std::unordered_map<std::uint64_t, std::vector<Value>> blocks_;
+    std::unordered_map<std::uint64_t, HeapBlock> blocks_;
 };
 
 Word integer(Value value) {
@@ -167,13 +201,17 @@ Word binary_result(Opcode opcode, Value left, Value right) {
     }
 }
 
-void call(std::vector<Frame>& frames, const Function& target, const Site& site) {
+void call(std::vector<Frame>& frames, const Function& target, const Site& site,
+          Heap& heap, std::optional<std::size_t> receiver_class = std::nullopt) {
     auto& operands = frames.back().operands;
     if (target.arity > operands.size()) {
         site.error("not enough operands for call to '" + target.name + "'");
     }
-    Frame callee(target);
     const auto arguments = std::span(operands).last(target.arity);
+    if (receiver_class) {
+        heap.object(arguments.front(), *receiver_class);
+    }
+    Frame callee(target);
     std::ranges::copy(arguments, callee.locals.begin());
     operands.resize(operands.size() - target.arity);
     frames.push_back(std::move(callee));
@@ -281,8 +319,13 @@ int run(const Program& program, std::istream& input, std::ostream& output) {
                 case Opcode::Halt:
                     return 0;
                 case Opcode::Call:
-                    call(frames, functions[index()], site);
+                    call(frames, functions[index()], site, heap);
                     break;
+                case Opcode::Invoke: {
+                    const auto& method = program.method_refs()[index()];
+                    call(frames, functions[method.function_index], site, heap, method.class_index);
+                    break;
+                }
                 case Opcode::Ret: {
                     const auto result = pop();
                     if (frames.size() == 1) {
@@ -293,6 +336,19 @@ int run(const Program& program, std::istream& input, std::ostream& output) {
                     }
                     frames.pop_back();
                     frames.back().operands.push_back(result);
+                    break;
+                }
+                case Opcode::GetField:
+                    frame.operands.push_back(heap.field(pop(), program.field_refs()[index()]));
+                    break;
+                case Opcode::PutField: {
+                    const auto value = pop();
+                    heap.field(pop(), program.field_refs()[index()]) = value;
+                    break;
+                }
+                case Opcode::New: {
+                    const auto& type = program.classes()[index()];
+                    frame.operands.emplace_back(heap.allocate_object(index(), type.fields.size()));
                     break;
                 }
                 case Opcode::Alloc:
