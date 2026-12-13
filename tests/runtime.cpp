@@ -18,6 +18,60 @@ int run_source(const char* source, std::ostream& out) {
 
 }  // namespace
 
+TEST_CASE("Collection traces the saved operand stack of a caller's handler", "[runtime][review]") {
+    std::istringstream program(R"(svm 1
+module app
+func main 0 2
+push 1
+alloc
+store 0
+load 0
+push 0
+push 31
+hstore
+load 0
+try 18
+store 0
+push 0
+store 0
+call churn
+store 1
+push 9
+throw
+endtry
+halt
+write
+push 0
+hload
+write
+halt
+end
+func churn 0 2
+push 300
+store 0
+load 0
+jz 12
+push 2048
+alloc
+store 1
+load 0
+push 1
+sub
+store 0
+jmp 2
+push 0
+ret
+end
+)");
+    std::istringstream input;
+    std::ostringstream output;
+    svm::HeapStatistics statistics;
+    REQUIRE(svm::run(svm::load_program(program), input, output, &statistics) == 0);
+    CHECK(output.str() == "9\n31\n");
+    CHECK(statistics.collections > 0);
+    CHECK(statistics.reclaimed_blocks > 200);
+}
+
 TEST_CASE("CLI links two modules with recursive calls, heap and exceptions", "[runtime]") {
     const char* args[] = {"svm", "examples/runtime.svm", "examples/support.svm"};
     std::istringstream in;
@@ -820,4 +874,68 @@ end
     std::ostringstream out;
     CHECK(svm::run(svm::load_program(sources), in, out) == 0);
     CHECK(out.str() == "42\n-4\n");
+}
+
+TEST_CASE("One virtual call selects the implementation of each receiver", "[runtime][inheritance]") {
+    std::ostringstream out;
+    CHECK(run_source(R"(svm 1
+module app
+class Leaf extends Child
+end
+class Child extends Base
+field extra
+method unused base_read
+method read child_read
+end
+class Base
+field value
+method read base_read
+method original base_read
+end
+func base_read 1 1
+load 0
+getfield Base.value
+ret
+end
+func child_read 1 1
+load 0
+getfield Child.value
+load 0
+getfield Child.extra
+add
+ret
+end
+func show 1 1
+load 0
+invoke Base.read
+write
+push 0
+ret
+end
+func main 0 1
+new Base
+store 0
+load 0
+push 3
+putfield Base.value
+load 0
+call show
+store 0
+new Leaf
+store 0
+load 0
+push 4
+putfield Base.value
+load 0
+push 5
+putfield Child.extra
+load 0
+call show
+load 0
+invoke Leaf.original
+write
+halt
+end
+)", out) == 0);
+    CHECK(out.str() == "3\n9\n4\n");
 }

@@ -79,16 +79,67 @@ struct Frame {
 struct HeapBlock {
     std::optional<std::size_t> class_id;  // Empty for arrays.
     std::vector<Value> cells;
+    std::optional<std::size_t> element_type;
+    bool marked = false;
 };
 
 class Heap {
 public:
-    Reference allocate(Word length) {
+    Heap(std::span<const Class> classes, std::span<const ArrayElement> elements)
+        : classes_(classes), elements_(elements) {}
+
+    void collect_if_due(std::span<const Frame> frames, std::span<const Value> globals,
+                        HeapStatistics* statistics) {
+        if (allocation_budget_ != 0) {
+            return;
+        }
+
+        std::vector<HeapBlock*> pending;
+        const auto mark = [&](std::span<const Value> values) {
+            for (const auto& value : values) {
+                if (const auto* reference = std::get_if<Reference>(&value)) {
+                    const auto block = blocks_.find(reference->id);
+                    if (block != blocks_.end() && !block->second.marked) {
+                        block->second.marked = true;
+                        pending.push_back(&block->second);
+                    }
+                }
+            }
+        };
+        mark(globals);
+        for (const auto& frame : frames) {
+            mark(frame.locals);
+            mark(frame.operands);
+            for (const auto& handler : frame.handlers) {
+                mark(handler.operands);
+            }
+        }
+        while (!pending.empty()) {
+            const auto* block = pending.back();
+            pending.pop_back();
+            mark(block->cells);
+        }
+
+        const auto before = blocks_.size();
+        std::size_t live_cost = 0;
+        std::erase_if(blocks_, [](const auto& item) { return !item.second.marked; });
+        for (auto& [id, block] : blocks_) {
+            block.marked = false;
+            live_cost += block.cells.size() + 1;
+        }
+        allocation_budget_ = std::max(minimum_budget, live_cost);
+        if (statistics) {
+            ++statistics->collections;
+            statistics->reclaimed_blocks += before - blocks_.size();
+        }
+    }
+
+    Reference allocate(Word length, std::optional<std::size_t> element_type = std::nullopt) {
         constexpr Word limit = 65'536;
         if (length < 0 || length > limit) {
             throw Fault{FaultCode::Allocation, "heap allocation size must be between 0 and " + std::to_string(limit)};
         }
-        return allocate_block(std::nullopt, static_cast<std::size_t>(length));
+        return allocate_block(std::nullopt, static_cast<std::size_t>(length), element_type);
     }
 
     Reference allocate_object(std::size_t class_id, std::size_t field_count) {
@@ -102,36 +153,102 @@ public:
     }
 
     Word length(Value value) {
-        return static_cast<Word>(array_cells(value).size());
+        return static_cast<Word>(array(value).cells.size());
     }
 
-    Value& cell(Value value, Word index) {
-        auto& cells = array_cells(value);
-        if (index < 0 || std::cmp_greater_equal(index, cells.size())) {
-            throw Fault{FaultCode::HeapIndex, "heap index out of range: " + std::to_string(index)};
+    void check_array_type(Value value, std::size_t element) {
+        if (array(value).element_type != element) {
+            throw Fault{FaultCode::InvalidType, "array has a different element type"};
         }
-        return cells[static_cast<std::size_t>(index)];
     }
 
-    HeapBlock& object(Value value, std::size_t class_index) {
+    bool is_array(Value value, std::optional<std::size_t> element = std::nullopt) {
+        if (!std::holds_alternative<Reference>(value)) {
+            return false;
+        }
+        const auto& storage = block(value);
+        return !storage.class_id && (!element || storage.element_type == element);
+    }
+
+    Value read_cell(Value reference, Word index) {
+        const auto& storage = array(reference);
+        const auto value = storage.cells[offset(storage, index)];
+        check_element(value, storage.element_type);
+        return value;
+    }
+
+    void write_cell(Value reference, Word index, Value value) {
+        auto& storage = array(reference);
+        const auto position = offset(storage, index);
+        check_element(value, storage.element_type);
+        storage.cells[position] = value;
+    }
+
+    HeapBlock& object(Value value, std::size_t class_index, std::span<const Class> classes) {
         auto& storage = block(value);
-        if (storage.class_id != class_index) {
-            throw Fault{FaultCode::InvalidType, "expected an object of the specified class"};
+        if (matches(storage, class_index, classes)) {
+            return storage;
         }
-        return storage;
+        throw Fault{FaultCode::InvalidType, "expected an object of the specified class"};
     }
 
-    Value& field(Value value, const FieldRef& ref) {
-        return object(value, ref.class_index).cells[ref.field_index];
+    bool is_instance(Value value, std::size_t class_index, std::span<const Class> classes) {
+        return std::holds_alternative<Reference>(value) && matches(block(value), class_index, classes);
+    }
+
+    Value& field(Value value, const FieldRef& ref, std::span<const Class> classes) {
+        return object(value, ref.class_index, classes).cells[ref.field_index];
     }
 
 private:
-    Reference allocate_block(std::optional<std::size_t> class_id, std::size_t size) {
+    static bool matches(const HeapBlock& storage, std::size_t expected, std::span<const Class> classes) {
+        for (auto type = storage.class_id; type; type = classes[*type].base) {
+            const auto& interfaces = classes[*type].interfaces;
+            if (*type == expected || std::ranges::find(interfaces, expected) != interfaces.end()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static std::size_t offset(const HeapBlock& storage, Word index) {
+        if (index < 0 || std::cmp_greater_equal(index, storage.cells.size())) {
+            throw Fault{FaultCode::HeapIndex, "heap index out of range: " + std::to_string(index)};
+        }
+        return static_cast<std::size_t>(index);
+    }
+
+    void check_element(Value value, std::optional<std::size_t> type) {
+        if (!type) {
+            return;
+        }
+        const auto& element = elements_[*type];
+        switch (element.kind) {
+            case ElementKind::Integer:
+                if (!std::holds_alternative<Word>(value)) {
+                    throw Fault{FaultCode::InvalidType, "array element must be an integer"};
+                }
+                break;
+            case ElementKind::Object:
+                object(value, element.index, classes_);
+                break;
+            case ElementKind::Array:
+                array(value);
+                break;
+            case ElementKind::TypedArray:
+                check_array_type(value, element.index);
+                break;
+        }
+    }
+
+    Reference allocate_block(std::optional<std::size_t> class_id, std::size_t size,
+                             std::optional<std::size_t> element_type = std::nullopt) {
         if (next_id_ == 0) {
             throw Fault{FaultCode::Allocation, "heap reference space exhausted"};
         }
         const Reference reference{next_id_};
-        blocks_.emplace(reference.id, HeapBlock{class_id, std::vector<Value>(size)});
+        blocks_.emplace(reference.id, HeapBlock{class_id, std::vector<Value>(size), element_type});
+        allocation_budget_ -= std::min(allocation_budget_, size + 1);
         ++next_id_;
         return reference;
     }
@@ -151,14 +268,18 @@ private:
         return it->second;
     }
 
-    std::vector<Value>& array_cells(Value value) {
+    HeapBlock& array(Value value) {
         auto& storage = block(value);
         if (storage.class_id.has_value()) {
             throw Fault{FaultCode::InvalidType, "expected an array"};
         }
-        return storage.cells;
+        return storage;
     }
 
+    std::span<const Class> classes_;
+    std::span<const ArrayElement> elements_;
+    static constexpr std::size_t minimum_budget = 32'768;
+    std::size_t allocation_budget_ = minimum_budget;
     std::uint64_t next_id_ = 1;
     std::unordered_map<std::uint64_t, HeapBlock> blocks_;
 };
@@ -201,16 +322,16 @@ Word binary_result(Opcode opcode, Value left, Value right) {
     }
 }
 
-void call(std::vector<Frame>& frames, const Function& target, const Site& site,
-          Heap& heap, std::optional<std::size_t> receiver_class = std::nullopt) {
-    auto& operands = frames.back().operands;
+std::span<const Value> call_arguments(std::span<const Value> operands, const Function& target, const Site& site) {
     if (target.arity > operands.size()) {
         site.error("not enough operands for call to '" + target.name + "'");
     }
-    const auto arguments = std::span(operands).last(target.arity);
-    if (receiver_class) {
-        heap.object(arguments.front(), *receiver_class);
-    }
+    return operands.last(target.arity);
+}
+
+void call(std::vector<Frame>& frames, const Function& target, const Site& site) {
+    auto& operands = frames.back().operands;
+    const auto arguments = call_arguments(operands, target, site);
     Frame callee(target);
     std::ranges::copy(arguments, callee.locals.begin());
     operands.resize(operands.size() - target.arity);
@@ -247,13 +368,19 @@ bool dispatch_exception(std::vector<Frame>& frames, Word exception) {
 
 }  // namespace
 
-int run(const Program& program, std::istream& input, std::ostream& output) {
+int run(const Program& program, std::istream& input, std::ostream& output,
+        HeapStatistics* heap_statistics) {
+    if (heap_statistics) {
+        *heap_statistics = {};
+    }
     const auto& functions = program.functions();
+    const auto& classes = program.classes();
+    std::vector<Value> globals(program.global_count());
     if (program.entry() >= functions.size()) {
         throw std::logic_error("program has no entry function");
     }
 
-    Heap heap;
+    Heap heap{classes, program.array_elements()};
     std::vector<Frame> frames;
     frames.emplace_back(functions[program.entry()]);
     for (;;) {
@@ -279,6 +406,12 @@ int run(const Program& program, std::istream& input, std::ostream& output) {
                     break;
                 case Opcode::Store:
                     frame.locals[index()] = pop();
+                    break;
+                case Opcode::Gload:
+                    frame.operands.push_back(globals[index()]);
+                    break;
+                case Opcode::Gstore:
+                    globals[index()] = pop();
                     break;
                 case Opcode::Add: case Opcode::Sub: case Opcode::Mul: case Opcode::Div: case Opcode::Mod:
                 case Opcode::Eq: case Opcode::Ne: case Opcode::Lt: case Opcode::Le: case Opcode::Gt: case Opcode::Ge: {
@@ -319,11 +452,24 @@ int run(const Program& program, std::istream& input, std::ostream& output) {
                 case Opcode::Halt:
                     return 0;
                 case Opcode::Call:
-                    call(frames, functions[index()], site, heap);
+                    call(frames, functions[index()], site);
                     break;
                 case Opcode::Invoke: {
                     const auto& method = program.method_refs()[index()];
-                    call(frames, functions[method.function_index], site, heap, method.class_index);
+                    const auto& declared = classes[method.class_index].methods[method.slot];
+                    const auto arguments = call_arguments(frame.operands, functions[declared.function_index], site);
+                    const auto& receiver = heap.object(arguments.front(), method.class_index, classes);
+                    const auto& available = classes[*receiver.class_id].methods;
+                    if (classes[method.class_index].interface_type) {
+                        const auto implementation = std::ranges::find(available, declared.name, &Method::name);
+                        if (implementation == available.end()
+                            || functions[implementation->function_index].arity != arguments.size()) {
+                            throw Fault{FaultCode::InvalidType, "receiver has no compatible interface method"};
+                        }
+                        call(frames, functions[implementation->function_index], site);
+                    } else {
+                        call(frames, functions[available[method.slot].function_index], site);
+                    }
                     break;
                 }
                 case Opcode::Ret: {
@@ -339,20 +485,60 @@ int run(const Program& program, std::istream& input, std::ostream& output) {
                     break;
                 }
                 case Opcode::GetField:
-                    frame.operands.push_back(heap.field(pop(), program.field_refs()[index()]));
+                    frame.operands.push_back(heap.field(pop(), program.field_refs()[index()], classes));
                     break;
                 case Opcode::PutField: {
                     const auto value = pop();
-                    heap.field(pop(), program.field_refs()[index()]) = value;
+                    heap.field(pop(), program.field_refs()[index()], classes) = value;
                     break;
                 }
                 case Opcode::New: {
-                    const auto& type = program.classes()[index()];
+                    // Collect before consuming operands or creating a reference outside a VM root.
+                    heap.collect_if_due(frames, globals, heap_statistics);
+                    const auto& type = classes[index()];
                     frame.operands.emplace_back(heap.allocate_object(index(), type.fields.size()));
                     break;
                 }
+                case Opcode::Is:
+                    frame.operands.emplace_back(Word{heap.is_instance(pop(), index(), classes)});
+                    break;
+                case Opcode::Cast: {
+                    const auto value = pop();
+                    heap.object(value, index(), classes);
+                    frame.operands.push_back(value);
+                    break;
+                }
+                case Opcode::CheckInt: {
+                    const auto value = pop();
+                    integer(value);
+                    frame.operands.push_back(value);
+                    break;
+                }
+                case Opcode::CheckArray: {
+                    const auto value = pop();
+                    heap.length(value);
+                    frame.operands.push_back(value);
+                    break;
+                }
+                case Opcode::CheckTypedArray: {
+                    const auto value = pop();
+                    heap.check_array_type(value, index());
+                    frame.operands.push_back(value);
+                    break;
+                }
+                case Opcode::IsArray:
+                    frame.operands.emplace_back(Word{heap.is_array(pop())});
+                    break;
+                case Opcode::IsTypedArray:
+                    frame.operands.emplace_back(Word{heap.is_array(pop(), index())});
+                    break;
                 case Opcode::Alloc:
+                    heap.collect_if_due(frames, globals, heap_statistics);
                     frame.operands.emplace_back(heap.allocate(pop_int()));
+                    break;
+                case Opcode::AllocTypedArray:
+                    heap.collect_if_due(frames, globals, heap_statistics);
+                    frame.operands.emplace_back(heap.allocate(pop_int(), index()));
                     break;
                 case Opcode::Free:
                     heap.release(pop());
@@ -362,14 +548,14 @@ int run(const Program& program, std::istream& input, std::ostream& output) {
                     break;
                 case Opcode::Hload: {
                     const auto offset = pop_int();
-                    const auto value = heap.cell(pop(), offset);
+                    const auto value = heap.read_cell(pop(), offset);
                     frame.operands.push_back(value);
                     break;
                 }
                 case Opcode::Hstore: {
                     const auto value = pop();
                     const auto offset = pop_int();
-                    heap.cell(pop(), offset) = value;
+                    heap.write_cell(pop(), offset, value);
                     break;
                 }
                 case Opcode::Try:
