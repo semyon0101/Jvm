@@ -234,9 +234,9 @@ TEST_CASE("Loader requires end after a class", "[loader]") {
                       "5: expected 'end' after class 'demo.Point'");
 }
 
-TEST_CASE("Loader reports unsupported method declarations", "[loader]") {
+TEST_CASE("Loader reports a missing method function", "[loader]") {
     CHECK_THROWS_WITH(load("svm 1\nmodule demo\nclass Point\nmethod move shift\nend\n"),
-                      "4: method declarations are not supported yet");
+                      "4: undefined local function 'shift' for method 'move'");
 }
 
 TEST_CASE("Classes with the same name in different modules stay separate", "[loader]") {
@@ -298,4 +298,74 @@ TEST_CASE("Field instructions cannot use classes from other modules", "[loader]"
         const svm::ModuleSource sources[] = {{"app.svm", app}, {"lib.svm", lib}};
         CHECK_THROWS_WITH(svm::load_program(sources), "app.svm:4: undefined class 'Box'");
     }
+}
+
+TEST_CASE("Methods resolve local functions before and after the class", "[loader]") {
+    const auto program = load(R"(svm 1
+module app
+func read_value 1 1
+load 0
+ret
+end
+class Counter
+field value
+method read read_value
+method add counter_add
+method increase counter_add
+end
+func main 0 0
+halt
+end
+func counter_add 2 2
+load 1
+ret
+end
+)");
+    const auto& methods = program.classes().at(0).methods;
+    REQUIRE(methods.size() == 3);
+    CHECK(methods[0].name == "read");
+    CHECK(methods[0].function_index == 0);
+    CHECK(methods[1].name == "add");
+    CHECK(methods[1].function_index == 2);
+    CHECK(methods[2].name == "increase");
+    CHECK(methods[2].function_index == methods[1].function_index);
+}
+
+TEST_CASE("Method names are scoped to each class", "[loader]") {
+    const auto program = load("svm 1\nmodule app\nfunc main 0 0\nhalt\nend\n"
+                              "class A\nmethod run first\nend\nclass B\nmethod run second\nend\n"
+                              "func second 1 1\nhalt\nend\nfunc first 1 1\nhalt\nend\n");
+    const auto& a = program.classes().at(0).methods.at(0);
+    const auto& b = program.classes().at(1).methods.at(0);
+    CHECK(program.functions().at(a.function_index).name == "app.first");
+    CHECK(program.functions().at(b.function_index).name == "app.second");
+}
+
+TEST_CASE("Method errors point to the declaration in the source file", "[loader]") {
+    const auto parse = [](const std::string& declarations) {
+        std::istringstream input("svm 1\nmodule app\nclass Box\n" + declarations +
+                                 "\nend\nfunc main 0 0\nhalt\nend\nfunc run 1 1\nhalt\nend\n");
+        const svm::ModuleSource sources[] = {{"app.svm", input}};
+        return svm::load_program(sources);
+    };
+    CHECK_THROWS_WITH(parse("method go missing"),
+                      "app.svm:4: undefined local function 'missing' for method 'go'");
+    CHECK_THROWS_WITH(parse("method go run\nmethod go run"),
+                      "app.svm:5: duplicate method 'go' in class 'app.Box'");
+    CHECK_THROWS_WITH(parse("method go main"),
+                      "app.svm:4: method function 'main' must take an object as its first argument");
+    for (const auto* line : {"method", "method go", "method go run extra", "method 1go run",
+                             "method go 1run", "method go lib.run"}) {
+        CAPTURE(line);
+        CHECK_THROWS_WITH(parse(line), "app.svm:4: expected 'method NAME FUNCTION'");
+    }
+}
+
+TEST_CASE("An imported function cannot implement a local method", "[loader]") {
+    std::istringstream app("svm 1\nmodule app\nimport lib.run 1\nclass Box\nmethod go run\nend\n"
+                           "func main 0 0\nhalt\nend\n");
+    std::istringstream lib("svm 1\nmodule lib\nexport run\nfunc run 1 1\nhalt\nend\n");
+    const svm::ModuleSource sources[] = {{"app.svm", app}, {"lib.svm", lib}};
+    CHECK_THROWS_WITH(svm::load_program(sources),
+                      "app.svm:5: undefined local function 'run' for method 'go'");
 }

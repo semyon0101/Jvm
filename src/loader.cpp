@@ -109,6 +109,18 @@ struct Declaration {
     std::size_t arity = 0;
 };
 
+struct ParsedMethod {
+    std::string name;
+    std::string function;
+    std::size_t line;
+};
+
+struct ParsedClass {
+    std::string name;
+    std::vector<Field> fields;
+    std::vector<ParsedMethod> methods;
+};
+
 struct Module {
     std::string source;
     std::string name;
@@ -116,7 +128,7 @@ struct Module {
     std::vector<Declaration> imports;
     std::vector<Declaration> exports;
     std::vector<ParsedFunction> functions;
-    std::vector<Class> classes;
+    std::vector<ParsedClass> classes;
 };
 
 bool name_start(char ch) {
@@ -247,12 +259,13 @@ ParsedFunction read_function(Reader& reader, const Module& module) {
     fail(module.source, reader.line + 1, "expected 'end' after function '" + function.body.name + "'");
 }
 
-Class read_class(Reader& reader, const Module& module) {
+ParsedClass read_class(Reader& reader, const Module& module) {
     if (reader.tokens.size() != 2 || !identifier(reader.tokens[1])) {
         reader.error("expected 'class NAME'");
     }
-    Class type{module.name + "." + reader.tokens[1], {}, {}};
+    ParsedClass type{module.name + "." + reader.tokens[1], {}, {}};
     std::set<std::string> fields;
+    std::set<std::string> methods;
     while (reader.next()) {
         const auto& directive = reader.tokens[0];
         if (directive == "end") {
@@ -262,10 +275,18 @@ Class read_class(Reader& reader, const Module& module) {
             return type;
         }
         if (directive == "method") {
-            reader.error("method declarations are not supported yet");
+            if (reader.tokens.size() != 3 || !identifier(reader.tokens[1]) || !identifier(reader.tokens[2])) {
+                reader.error("expected 'method NAME FUNCTION'");
+            }
+            const auto& name = reader.tokens[1];
+            if (!methods.insert(name).second) {
+                reader.error("duplicate method '" + name + "' in class '" + type.name + "'");
+            }
+            type.methods.push_back({name, reader.tokens[2], reader.line});
+            continue;
         }
         if (directive != "field") {
-            reader.error("expected 'field NAME' or 'end' in class '" + type.name + "'");
+            reader.error("expected 'field NAME', 'method NAME FUNCTION' or 'end' in class '" + type.name + "'");
         }
         if (reader.tokens.size() != 2 || !identifier(reader.tokens[1])) {
             reader.error("expected 'field NAME'");
@@ -348,10 +369,6 @@ LinkedProgram link(std::vector<Module> modules) {
         if (!module_names.insert(module.name).second) {
             fail(module.source, module.name_line, "duplicate module '" + module.name + "'");
         }
-        for (auto& type : module.classes) {
-            class_indices.emplace(type.name, classes.size());
-            classes.push_back(std::move(type));
-        }
         FunctionIndex locals;
         for (auto& function : module.functions) {
             const auto& qualified_name = function.body.name;
@@ -360,6 +377,23 @@ LinkedProgram link(std::vector<Module> modules) {
                 fail(module.source, function.body.line, "duplicate function '" + qualified_name + "'");
             }
             functions.push_back(std::move(function.body));
+        }
+        for (auto& parsed : module.classes) {
+            Class type{std::move(parsed.name), std::move(parsed.fields), {}};
+            for (const auto& method : parsed.methods) {
+                const auto target = locals.find(method.function);
+                if (target == locals.end()) {
+                    fail(module.source, method.line, "undefined local function '" + method.function
+                         + "' for method '" + method.name + "'");
+                }
+                if (functions[target->second].arity == 0) {
+                    fail(module.source, method.line, "method function '" + method.function
+                         + "' must take an object as its first argument");
+                }
+                type.methods.push_back({method.name, target->second});
+            }
+            class_indices.emplace(type.name, classes.size());
+            classes.push_back(std::move(type));
         }
         for (const auto& symbol : module.exports) {
             const auto local = locals.find(symbol.name);
