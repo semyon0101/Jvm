@@ -29,6 +29,7 @@ constexpr InstructionSpec instructions[] = {
     {"jmp", Opcode::Jmp, Operand::Target}, {"jz", Opcode::Jz, Operand::Target},
     {"read", Opcode::Read, Operand::Target}, {"write", Opcode::Write}, {"halt", Opcode::Halt},
     {"call", Opcode::Call, Operand::Symbol}, {"ret", Opcode::Ret},
+    {"new", Opcode::New, Operand::Symbol},
     {"alloc", Opcode::Alloc}, {"free", Opcode::Free}, {"hlen", Opcode::Hlen},
     {"hload", Opcode::Hload}, {"hstore", Opcode::Hstore},
     {"try", Opcode::Try, Operand::Target}, {"endtry", Opcode::Endtry}, {"throw", Opcode::Throw},
@@ -90,14 +91,14 @@ struct Reader {
     }
 };
 
-struct CallReference {
+struct SymbolReference {
     std::size_t instruction;
     std::string symbol;
 };
 
 struct ParsedFunction {
     Function body;
-    std::vector<CallReference> calls;
+    std::vector<SymbolReference> references;
 };
 
 struct Declaration {
@@ -145,11 +146,13 @@ void read_instruction(Reader& reader, ParsedFunction& function) {
             reader.error("'" + name + "' expects no operand");
         }
     } else if (spec->operand == Operand::Symbol) {
-        if (reader.tokens.size() != 2
-            || (!identifier(reader.tokens[1]) && !qualified(reader.tokens[1]))) {
-            reader.error("'" + name + "' expects one function name");
+        const bool is_class = spec->opcode == Opcode::New;
+        if (reader.tokens.size() != 2 || (!identifier(reader.tokens[1])
+            && (is_class || !qualified(reader.tokens[1])))) {
+            reader.error(is_class ? "'new' expects one local class name"
+                                  : "'call' expects one function name");
         }
-        function.calls.push_back({function.body.code.size(), reader.tokens[1]});
+        function.references.push_back({function.body.code.size(), reader.tokens[1]});
     } else {
         if (reader.tokens.size() != 2) {
             reader.error("'" + name + "' expects one integer operand");
@@ -331,11 +334,15 @@ LinkedProgram link(std::vector<Module> modules) {
     std::vector<Function> functions;
 
     std::vector<Class> classes;
+    std::map<std::string, std::size_t> class_indices;
     for (auto& module : modules) {
         if (!module_names.insert(module.name).second) {
             fail(module.source, module.name_line, "duplicate module '" + module.name + "'");
         }
-        std::ranges::move(module.classes, std::back_inserter(classes));
+        for (auto& type : module.classes) {
+            class_indices.emplace(type.name, classes.size());
+            classes.push_back(std::move(type));
+        }
         FunctionIndex locals;
         for (auto& function : module.functions) {
             const auto& qualified_name = function.body.name;
@@ -384,12 +391,17 @@ LinkedProgram link(std::vector<Module> modules) {
             }
         }
         for (const auto& function : module.functions) {
-            for (const auto& call : function.calls) {
-                auto& instruction = functions[index].code[call.instruction];
-                const auto& table = qualified(call.symbol) ? imports : local_indices[module_id];
-                const auto target = table.find(call.symbol);
+            for (const auto& ref : function.references) {
+                auto& instruction = functions[index].code[ref.instruction];
+                const bool is_class = instruction.opcode == Opcode::New;
+                const auto& table = is_class ? class_indices
+                    : (qualified(ref.symbol) ? imports : local_indices[module_id]);
+                const auto target = table.find(is_class ? module.name + "." + ref.symbol : ref.symbol);
                 if (target == table.end()) {
-                    fail(module.source, instruction.line, "undefined function '" + call.symbol + "'");
+                    if (is_class) {
+                        fail(module.source, instruction.line, "undefined class '" + ref.symbol + "'");
+                    }
+                    fail(module.source, instruction.line, "undefined function '" + ref.symbol + "'");
                 }
                 instruction.operand = static_cast<Word>(target->second);
             }

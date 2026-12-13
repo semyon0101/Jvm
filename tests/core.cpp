@@ -253,3 +253,28 @@ TEST_CASE("Classes with the same name in different modules stay separate", "[loa
     CHECK(classes[0].fields[0].name == "x");
     CHECK(classes[1].fields[0].name == "y");
 }
+
+TEST_CASE("Loader rejects new with an unknown class even after halt", "[loader]") {
+    CHECK_THROWS_WITH(load("svm 1\nmodule demo\nfunc main 0 0\nhalt\nnew Missing\nend\n"),
+                      "5: undefined class 'Missing'");
+}
+
+TEST_CASE("New cannot access another module's class", "[loader]") {
+    std::istringstream app("svm 1\nmodule app\nfunc main 0 0\nnew Point\nhalt\nend\n");
+    std::istringstream lib("svm 1\nmodule lib\nclass Point\nend\n");
+    const svm::ModuleSource sources[] = {{"app.svm", app}, {"lib.svm", lib}};
+    CHECK_THROWS_WITH(svm::load_program(sources), "app.svm:4: undefined class 'Point'");
+    CHECK_THROWS_WITH(load("svm 1\nmodule app\nfunc main 0 0\nnew lib.Point\nhalt\nend\n"),
+                      "4: 'new' expects one local class name");
+}
+
+TEST_CASE("New resolves identical class names in the defining module", "[loader]") {
+    std::istringstream app("svm 1\nmodule app\nclass Point\nend\nfunc main 0 0\nnew Point\nhalt\nend\n");
+    std::istringstream lib("svm 1\nmodule lib\nclass Point\nend\nfunc make 0 0\nnew Point\nret\nend\n");
+    const svm::ModuleSource sources[] = {{"app.svm", app}, {"lib.svm", lib}};
+    const auto program = svm::load_program(sources);
+    for (const auto& function : program.functions()) {
+        const auto index = static_cast<std::size_t>(function.code.at(0).operand);
+        CHECK(program.classes().at(index).name == function.name.substr(0, function.name.find('.')) + ".Point");
+    }
+}

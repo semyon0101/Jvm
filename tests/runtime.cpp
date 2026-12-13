@@ -357,3 +357,75 @@ ret
 end
 )", out) == 0);
 }
+
+TEST_CASE("New creates distinct objects that free releases independently", "[runtime]") {
+    std::ostringstream out;
+    CHECK(run_source(R"(svm 1
+module app
+func main 0 2
+new Point
+store 0
+new Point
+store 1
+load 0
+load 1
+eq
+write
+load 0
+free
+load 1
+free
+halt
+end
+class Point
+field x
+field y
+end
+)", out) == 0);
+    CHECK(out.str() == "0\n");
+}
+
+TEST_CASE("Array operations reject objects and a second free fails", "[runtime]") {
+    std::ostringstream out;
+    CHECK(run_source(R"(svm 1
+module app
+class Box
+field value
+end
+func main 0 1
+new Box
+store 0
+try 7
+load 0
+hlen
+endtry
+halt
+write
+try 14
+load 0
+push 0
+hload
+endtry
+halt
+write
+try 22
+load 0
+push 0
+push 42
+hstore
+endtry
+halt
+write
+load 0
+free
+try 30
+load 0
+free
+endtry
+halt
+write
+halt
+end
+)", out) == 0);
+    CHECK(out.str() == "-4\n-4\n-4\n-3\n");
+}

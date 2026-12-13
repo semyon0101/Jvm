@@ -317,6 +317,11 @@ int run(const Program& program, std::istream& input, std::ostream& output) {
                     frames.back().operands.push_back(result);
                     break;
                 }
+                case Opcode::New: {
+                    const auto& type = program.classes()[index()];
+                    frame.operands.emplace_back(heap.allocate_object(index(), type.fields.size()));
+                    break;
+                }
                 case Opcode::Alloc:
                     frame.operands.emplace_back(heap.allocate(pop_int()));
                     break;

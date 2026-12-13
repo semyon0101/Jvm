@@ -21,7 +21,7 @@ enum class Opcode {
     Add, Sub, Mul, Div, Mod,
     Eq, Ne, Lt, Le, Gt, Ge,
     Jmp, Jz, Read, Write, Halt,
-    Call, Ret, Alloc, Free, Hload, Hstore, Hlen, Try, Endtry, Throw,
+    Call, Ret, Alloc, New, Free, Hload, Hstore, Hlen, Try, Endtry, Throw,
 };
 
 struct Instruction {
