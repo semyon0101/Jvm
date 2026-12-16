@@ -62,7 +62,8 @@ std::vector<Token> lex(std::string_view source, const std::string& path) {
             }
         } else {
             const auto pair = source.substr(pos, 2);
-            if (pair == "==" || pair == "!=" || pair == "<=" || pair == ">="
+            // Leave '>' separate: Box<int>=value closes a type before assignment.
+            if (pair == "==" || pair == "!=" || pair == "<="
                 || pair == "->" || pair == "&&" || pair == "||") {
                 pos += 2;
             } else if (std::string_view("(){}[],;:.=+-*/%!<>").find(ch) != std::string_view::npos) {
@@ -93,9 +94,9 @@ Function function(Parser& parser, Token name, bool exported = false, MemberModif
     parser.expect("(");
     if (!parser.match(")")) {
         do {
-            auto name = parser.name();
+            auto parameter_name = parser.name();
             auto type = parser.type();
-            result.parameters.push_back({std::move(name), std::move(type)});
+            result.parameters.push_back({std::move(parameter_name), std::move(type)});
         } while (parser.match(","));
         parser.expect(")");
     }
@@ -307,12 +308,43 @@ std::string Parser::type() {
     return match(":") ? type_name().text : "";
 }
 
-Token Parser::type_name() {
+std::string qualified_name(const Module& module, std::string_view name) {
+    return name.find('.') == std::string_view::npos ? module.name + "." + std::string(name) : std::string(name);
+}
+
+const Class* lookup_class(const Modules& modules, std::string_view name) {
+    const auto dot = name.find('.');
+    if (dot == std::string_view::npos) {
+        return nullptr;
+    }
+    const auto module = modules.find(std::string(name.substr(0, dot)));
+    if (module == modules.end()) {
+        return nullptr;
+    }
+    const auto type = module->second.classes.find(std::string(name.substr(dot + 1)));
+    return type == module->second.classes.end() ? nullptr : &type->second;
+}
+
+bool is_template(const Class& type) {
+    return type.type_parameter && !type.type_argument;
+}
+
+bool Parser::is_generic_type(const std::string& name) const {
+    if (!modules_) {
+        throw std::logic_error("type lookup requires loaded modules");
+    }
+    const auto* type = lookup_class(*modules_, qualified_name(module_, name));
+    return type && is_template(*type);
+}
+
+Token Parser::type_name(bool allow_comparison) {
     auto token = name();
     if (match(".")) {
         token.text += "." + name().text;
     }
-    if (match("<")) {
+    // After 'as' or 'is', '<' starts a comparison unless the type takes an argument.
+    if (peek().text == "<" && (!allow_comparison || is_generic_type(token.text))) {
+        take();
         token.text += "<" + type_name().text;
         expect(">");
         token.text += ">";
@@ -388,6 +420,12 @@ Module read_module(const std::filesystem::path& path) {
         const auto key = declared.name;
         if (!module.functions.emplace(key.text, std::move(declared)).second) {
             parser.error(key, "duplicate function '" + key.text + "'");
+        }
+    }
+    for (const auto& [imported, token] : module.imports) {
+        if (const auto type = module.classes.find(imported); type != module.classes.end()) {
+            parser.error(type->second.name, "type '" + imported + "' conflicts with imported module at "
+                         + std::to_string(token.line) + ":" + std::to_string(token.column));
         }
     }
     return module;

@@ -1,5 +1,5 @@
 #include "compiler.hpp"
-#include "language.hpp"
+#include "expression.hpp"
 #include "program.hpp"
 
 #include <algorithm>
@@ -13,147 +13,9 @@ namespace {
 using namespace language;
 using language::Class;
 using language::Function;
-using Modules = std::map<std::string, Module>;
-
-enum class ExprKind { Literal, Name, Unary, Binary, TypeCheck, New, NewArray, Call, Member, Index };
-
-struct Expr {
-    ExprKind kind;
-    Token token;
-    std::vector<Expr> operands;
-};
-
-struct BinaryOperator {
-    std::string_view spelling;
-    int precedence;
-    std::string_view instruction;
-};
-
-constexpr BinaryOperator operators[] = {
-    {"||", 1, ""}, {"&&", 2, ""},
-    {"==", 3, "eq"}, {"!=", 3, "ne"},
-    {"<", 4, "lt"}, {"<=", 4, "le"}, {">", 4, "gt"}, {">=", 4, "ge"},
-    {"is", 4, "is"}, {"instanceof", 4, "is"}, {"as", 7, "cast"},
-    {"+", 5, "add"}, {"-", 5, "sub"},
-    {"*", 6, "mul"}, {"/", 6, "div"}, {"%", 6, "mod"},
-};
-
-Expr expression(Parser& parser, int minimum = 1);
-
-Expr primary(Parser& parser) {
-    auto token = parser.take();
-    if (token.kind == TokenKind::Number || token.text == "true" || token.text == "false") {
-        return {ExprKind::Literal, std::move(token), {}};
-    }
-    if (token.text == "(") {
-        auto result = expression(parser);
-        parser.expect(")");
-        return result;
-    }
-    if (token.text == "new") {
-        auto type = parser.type_name();
-        if (parser.match("[")) {
-            Expr result{ExprKind::NewArray, std::move(type), {}};
-            result.operands.push_back(expression(parser));
-            parser.expect("]");
-            return result;
-        }
-        parser.expect("(");
-        Expr result{ExprKind::New, std::move(type), {}};
-        if (!parser.match(")")) {
-            do {
-                result.operands.push_back(expression(parser));
-            } while (parser.match(","));
-            parser.expect(")");
-        }
-        return result;
-    }
-    if (token.kind == TokenKind::Name) {
-        return {ExprKind::Name, std::move(token), {}};
-    }
-    parser.error(token, "expected an expression");
-}
-
-Expr unary(Parser& parser) {
-    if (parser.peek().text == "-" || parser.peek().text == "!") {
-        auto operation = parser.take();
-        if (operation.text == "-" && parser.peek().kind == TokenKind::Number) {
-            auto negative = parser.take();
-            negative.text.insert(negative.text.begin(), '-');
-            return {ExprKind::Literal, std::move(negative), {}};
-        }
-        Expr result{ExprKind::Unary, std::move(operation), {}};
-        result.operands.push_back(unary(parser));
-        return result;
-    }
-
-    auto result = primary(parser);
-    for (;;) {
-        auto punctuation = parser.peek();
-        if (parser.match(".")) {
-            Expr member{ExprKind::Member, parser.name(), {}};
-            member.operands.push_back(std::move(result));
-            result = std::move(member);
-        } else if (parser.match("[")) {
-            Expr item{ExprKind::Index, std::move(punctuation), {}};
-            item.operands.push_back(std::move(result));
-            item.operands.push_back(expression(parser));
-            parser.expect("]");
-            result = std::move(item);
-        } else if (parser.match("(")) {
-            Expr call{ExprKind::Call, std::move(punctuation), {}};
-            call.operands.push_back(std::move(result));
-            if (!parser.match(")")) {
-                do {
-                    call.operands.push_back(expression(parser));
-                } while (parser.match(","));
-                parser.expect(")");
-            }
-            result = std::move(call);
-        } else {
-            return result;
-        }
-    }
-}
-
-Expr expression(Parser& parser, int minimum) {
-    auto left = unary(parser);
-    for (;;) {
-        const auto binary = std::ranges::find(operators, parser.peek().text, &BinaryOperator::spelling);
-        if (binary == std::end(operators) || binary->precedence < minimum) {
-            return left;
-        }
-        Expr combined{ExprKind::Binary, parser.take(), {}};
-        combined.operands.push_back(std::move(left));
-        if (binary->instruction == "is" || binary->instruction == "cast") {
-            combined.kind = ExprKind::TypeCheck;
-            combined.operands.push_back({ExprKind::Name, parser.type_name(), {}});
-        } else {
-            combined.operands.push_back(expression(parser, binary->precedence + 1));
-        }
-        left = std::move(combined);
-    }
-}
 
 std::string class_name(const Class& type) {
     return type.module + "." + type.name.text;
-}
-
-std::string qualified_name(const Module& module, std::string_view name) {
-    return name.find('.') == std::string_view::npos ? module.name + "." + std::string(name) : std::string(name);
-}
-
-const Class* lookup_class(const Modules& modules, std::string_view name) {
-    const auto dot = name.find('.');
-    if (dot == std::string_view::npos) {
-        return nullptr;
-    }
-    const auto module = modules.find(std::string(name.substr(0, dot)));
-    if (module == modules.end()) {
-        return nullptr;
-    }
-    const auto type = module->second.classes.find(std::string(name.substr(dot + 1)));
-    return type == module->second.classes.end() ? nullptr : &type->second;
 }
 
 const Class* visible_class(const Modules& modules, const Module& module, std::string_view name) {
@@ -162,10 +24,6 @@ const Class* visible_class(const Modules& modules, const Module& module, std::st
         return nullptr;
     }
     return type;
-}
-
-bool is_template(const Class& type) {
-    return type.type_parameter && !type.type_argument;
 }
 
 void normalize_class(Modules& modules, const Module& module, Class& type);
@@ -431,15 +289,23 @@ void validate(Modules& modules) {
                 });
             };
             if (type->is_abstract && !type->is_interface && !type->methods.contains(key)
-                && (!implementation || (implementation->modifiers.is_abstract && !satisfies(implementation)))) {
-                const auto best = std::ranges::find_if(overloads, [&](const Function* candidate) {
-                    return satisfies(candidate) && (!implementation || compatible_result(*candidate, *implementation));
-                });
-                if (best == overloads.end()) {
-                    parser.error(type->name, "incompatible interface result types for '" + overloads.front()->name.text
-                                 + "'. Declare an explicit compatible override");
+                && (!implementation || implementation->modifiers.access == Access::Protected
+                    || (implementation->modifiers.is_abstract && !satisfies(implementation)))) {
+                // Inherit the public obligation, never the protected implementation's body.
+                auto requirement = *overloads.front();
+                if (implementation && satisfies(implementation)) {
+                    requirement.result = implementation->result;
+                } else {
+                    const auto best = std::ranges::find_if(overloads, [&](const Function* candidate) {
+                        return satisfies(candidate) && (!implementation || compatible_result(*candidate, *implementation));
+                    });
+                    if (best == overloads.end()) {
+                        parser.error(type->name, "incompatible interface result types for '" + requirement.name.text
+                                     + "'. Declare an explicit compatible override");
+                    }
+                    requirement.result = (*best)->result;
                 }
-                implementation = &type->methods.emplace(key, **best).first->second;
+                implementation = &type->methods.emplace(key, std::move(requirement)).first->second;
             }
             if (!implementation || implementation->modifiers.is_static
                 || implementation->modifiers.access != Access::Public
@@ -494,6 +360,7 @@ struct Local {
 
 struct Loop {
     std::size_t head;
+    std::size_t scope_depth;
     std::vector<std::size_t> exits;
 };
 
@@ -502,7 +369,7 @@ public:
     Generator(const Module& module, Modules& modules, const Function& function,
               const Class* owner, std::map<std::string, std::size_t>& imports)
         : module_(module), modules_(modules), function_(function), owner_(owner),
-          parser_(module, function.body.value_or(0)), imports_(imports) {
+          parser_(module, function.body.value_or(0), modules), imports_(imports) {
         scopes_.emplace_back();
         if (owner && !function.modifiers.is_static) {
             const Token receiver{TokenKind::Name, "this", function.name.line, function.name.column};
@@ -544,6 +411,9 @@ private:
             parser_.error(name, "duplicate local '" + name.text + "'");
         }
         Local local{allocate(name), std::move(type), check_on_read};
+        if (local.type != "int") {
+            reference_slots_.push_back(local.index);
+        }
         scopes_.back().emplace(name.text, local);
         return local;
     }
@@ -635,6 +505,21 @@ private:
     std::optional<std::string> builtin(const std::string& name, const Expr& expr);
     std::string call_function(const Expr& expr, const Function& function, std::string target);
     bool statement();
+    void clear_slot(const Token& where, std::size_t index) {
+        emit(where, "push 0");
+        emit(where, "store " + std::to_string(index));
+    }
+
+    void clear_scopes(const Token& where, std::size_t depth) {
+        for (auto i = depth; i < scopes_.size(); ++i) {
+            for (const auto& [name, local] : scopes_[i]) {
+                if (local.type != "int") {
+                    clear_slot(where, local.index);
+                }
+            }
+        }
+    }
+
     bool block(bool new_scope = true);
 
     const Module& module_;
@@ -646,6 +531,8 @@ private:
     std::vector<InstructionText> code_;
     std::vector<std::map<std::string, Local>> scopes_;
     std::vector<Loop> loops_;
+    // A throw can bypass cleanup in any nested block of a try.
+    std::vector<std::size_t> reference_slots_;
     std::optional<std::size_t> discard_;
     std::size_t local_count_ = 0;
     std::size_t arity_ = 0;
@@ -843,7 +730,7 @@ std::string Generator::generate(const Expr& expr) {
             if (token.text == "-") {
                 emit(token, "push 0");
             }
-            require_type("int", generate(expr.operands.front()), token);
+            convert("int", generate(expr.operands.front()), token);
             if (token.text == "-") {
                 emit(token, "sub");
             } else {
@@ -861,12 +748,12 @@ std::string Generator::generate(const Expr& expr) {
                     emit(token, "push 1");
                     const auto end = emit(token, "jmp");
                     patch_here(alternative);
-                    require_type("int", generate(right), token);
+                    convert("int", generate(right), token);
                     emit(token, "push 0");
                     emit(token, "ne");
                     patch_here(end);
                 } else {
-                    require_type("int", generate(right), token);
+                    convert("int", generate(right), token);
                     emit(token, "push 0");
                     emit(token, "ne");
                     const auto end = emit(token, "jmp");
@@ -1072,7 +959,7 @@ std::string Generator::call(const Expr& expr) {
 }
 
 bool Generator::block(bool new_scope) {
-    parser_.expect("{");
+    const auto opening = parser_.expect("{");
     if (new_scope) {
         scopes_.emplace_back();
     }
@@ -1082,6 +969,7 @@ bool Generator::block(bool new_scope) {
         returns = returns || statement_returns;
     }
     if (new_scope) {
+        clear_scopes(opening, scopes_.size() - 1);
         scopes_.pop_back();
     }
     return returns;
@@ -1131,7 +1019,7 @@ bool Generator::statement() {
         require_type("int", generate(expression(parser_)), first);
         parser_.expect(")");
         const auto exit = emit(first, "jz");
-        loops_.push_back({head, {}});
+        loops_.push_back({head, scopes_.size(), {}});
         block();
         patch(emit(first, "jmp"), head);
         patch_here(exit);
@@ -1143,6 +1031,7 @@ bool Generator::statement() {
         if (loops_.empty()) {
             parser_.error(first, first.text + " outside a loop");
         }
+        clear_scopes(first, loops_.back().scope_depth);
         const auto branch = emit(first, "jmp");
         if (first.text == "break") {
             loops_.back().exits.push_back(branch);
@@ -1152,6 +1041,7 @@ bool Generator::statement() {
         parser_.expect(";");
     } else if (parser_.match("try")) {
         const auto handler = emit(first, "try");
+        const auto first_slot = reference_slots_.size();
         const bool try_returns = block();
         emit(first, "endtry");
         const auto end = emit(first, "jmp");
@@ -1163,7 +1053,11 @@ bool Generator::statement() {
         scopes_.emplace_back();
         const auto error = declare(name, "int");
         emit(name, "store " + std::to_string(error.index));
+        for (auto i = first_slot; i < reference_slots_.size(); ++i) {
+            clear_slot(name, reference_slots_[i]);
+        }
         const bool catch_returns = block(false);
+        clear_scopes(name, scopes_.size() - 1);
         scopes_.pop_back();
         patch_here(end);
         return try_returns && catch_returns;
@@ -1235,7 +1129,7 @@ void Generator::initialize_fields(const Class& type, bool is_static) {
     });
     for (const auto* field : fields) {
         const auto& declaration = field->declaration;
-        Parser source(module_, *field->initializer);
+        Parser source(module_, *field->initializer, modules_);
         if (!is_static) {
             emit(declaration.name, "load 0");
         }
@@ -1332,13 +1226,19 @@ void Generator::write_initializer(std::ostream& output, const Class& type) {
 }
 
 void Generator::check_parameters() {
-    for (const auto& parameter : function_.parameters) {
-        const auto& argument = local(parameter.name);
+    const auto check = [&](const Local& argument, const Token& where) {
         if (!argument.type.empty()) {
-            emit(parameter.name, "load " + std::to_string(argument.index));
-            check_value(argument.type, parameter.name);
-            emit(parameter.name, "store " + std::to_string(argument.index));
+            emit(where, "load " + std::to_string(argument.index));
+            check_value(argument.type, where);
+            emit(where, "store " + std::to_string(argument.index));
         }
+    };
+    // Private and super calls bypass invoke. An argument can even free the receiver.
+    if (const auto* receiver = find_local("this")) {
+        check(*receiver, function_.name);
+    }
+    for (const auto& parameter : function_.parameters) {
+        check(local(parameter.name), parameter.name);
     }
 }
 
