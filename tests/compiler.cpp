@@ -614,3 +614,42 @@ fn main() {
     CHECK(statistics.collections > 0);
     CHECK(statistics.reclaimed_blocks > 200);
 }
+
+TEST_CASE("Logical operators check only evaluated any operands", "[compiler][logic]") {
+    const Sources sources;
+    const auto entry = sources.write("entry.sl", R"(fn main() {
+    let v: any = array(1);
+    try { print(1 && v); } catch (code) { print(code); }
+    try { print(0 || v); } catch (code) { print(code); }
+    try { print(!v); } catch (code) { print(code); }
+    print(0 && v);
+    print(1 || v);
+    v = 7;
+    print(1 && v);
+    print(!v);
+})");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "-4\n-4\n-4\n0\n1\n1\n0\n");
+}
+
+TEST_CASE("Leaving a scope releases its roots and preserves outer locals", "[compiler][gc]") {
+    const Sources sources;
+    std::string body;
+    SECTION("normal exit") { body = "{ let tmp: any = array(32768); }"; }
+    SECTION("break") { body = "while (1) { let tmp = array(32768); break; }"; }
+    SECTION("continue") {
+        body = "let i = 1; while (i) { i = 0; let tmp = array(32768); continue; }";
+    }
+    SECTION("exception") { body = "try { { let tmp = array(32768); throw 7; } } catch (e) {}"; }
+    SECTION("catch exit") { body = "try { throw 7; } catch (e) { let tmp = array(32768); }"; }
+    const auto entry = sources.write("entry.sl", "fn main() { let keep = array(2); " + body +
+        " array(1); print(len(keep)); }");
+    std::istringstream input;
+    std::ostringstream output;
+    svm::HeapStatistics statistics;
+    REQUIRE(svm::run_source_file(entry, input, output, &statistics) == 0);
+    CHECK(output.str() == "2\n");
+    CHECK(statistics.reclaimed_blocks == 1);
+}

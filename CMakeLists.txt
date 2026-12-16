@@ -8,7 +8,7 @@ target_compile_features(svm_core PUBLIC cxx_std_20)
 add_executable(svm src/main.cpp)
 target_link_libraries(svm PRIVATE svm_core)
 
-add_library(svm_language STATIC src/language.cpp src/compiler.cpp)
+add_library(svm_language STATIC src/language.cpp src/expression.cpp src/compiler.cpp)
 target_link_libraries(svm_language PUBLIC svm_core)
 add_executable(svmc src/compiler_main.cpp)
 target_link_libraries(svmc PRIVATE svm_language)
