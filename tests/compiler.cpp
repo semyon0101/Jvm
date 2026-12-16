@@ -93,6 +93,67 @@ TEST_CASE("Source imports are transitive and functions need to be exported", "[c
                       Catch::Matchers::ContainsSubstring("entry.sl:2:18: module 'leaf' does not export 'hidden'"));
 }
 
+TEST_CASE("A local type cannot share its name with an imported module", "[compiler][imports]") {
+    const Sources sources;
+    sources.write("settings.sl", "export fn read() -> int { return 100; }");
+    const std::string type = R"(class settings {
+    static field value: int = 5;
+    static fn read() -> int { return 8; }
+}
+)";
+    std::string declarations;
+    SECTION("import first") { declarations = "import settings;\n" + type; }
+    SECTION("class first") { declarations = type + "import settings;\n"; }
+    const auto entry = sources.write("entry.sl", declarations +
+        "fn main() { print(settings.value); print(settings.read()); }");
+    std::istringstream input;
+    std::ostringstream output;
+    CHECK_THROWS_WITH(svm::run_source_file(entry, input, output),
+                      Catch::Matchers::ContainsSubstring("type 'settings' conflicts with imported module"));
+    CHECK(output.str().empty());
+}
+
+TEST_CASE("A comparison can follow a cast or type test without parentheses", "[compiler][expressions]") {
+    const Sources sources;
+    sources.write("library.sl", "export class Item {}\nexport class Box<T> {}");
+    const auto entry = sources.write("entry.sl", R"(import library;
+class Item {}
+fn main() {
+    let v: any = 1;
+    let limit = 2;
+    print(v as int < 2);
+    print(v as int < limit);
+    print(v as int < limit > 0);
+    print(new Item() is Item < limit);
+    print(new library.Item() is library.Item < limit > 0);
+    print(new library.Box<int>() is library.Box<int> < limit);
+    print(v as int >= limit);
+})");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "1\n1\n1\n1\n1\n1\n0\n");
+}
+
+TEST_CASE("Generic closing brackets can touch assignment and comparison operators", "[compiler][expressions]") {
+    const Sources sources;
+    const auto entry = sources.write("entry.sl", R"(class Box<T> {}
+class Holder { field box: Box<int>=new Box<int>(); }
+fn main() {
+    let x: Box<int>=new Box<int>();
+    let nested: Box<Box<int>>=new Box<Box<int>>();
+    print(x is Box<int>==1);
+    print(nested is Box<Box<int>>);
+    print(new Holder().box is Box<int>);
+    print(2>=2);
+    print(1>=2);
+})");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "1\n1\n1\n1\n0\n");
+}
+
 TEST_CASE("Compiler and runtime report positions in the original source", "[compiler]") {
     const Sources sources;
     const auto entry = sources.write("entry.sl", "fn main() {\n    print(missing);\n}\n");
@@ -162,6 +223,68 @@ fn main() { print(new Child(5).read()); }
     CHECK(output.str() == "10\n");
 }
 
+TEST_CASE("Direct instance calls check the receiver after argument evaluation", "[compiler][oop]") {
+    const Sources sources;
+    const auto entry = sources.write("entry.sl", R"(class Base {
+    fn value() -> int { return 8; }
+}
+class Box extends Base {
+    private fn secret(n: int) -> int { return n + 7; }
+    fn probe(other: Box) {
+        print(other.secret(0));
+        print(super.value());
+        try { print(other.secret(free(other))); } catch (e) { print(e); }
+        try { print(other.secret(1)); } catch (e) { print(e); }
+        free(this);
+        try { print(this.secret(0)); } catch (e) { print(e); }
+        try { print(super.value()); } catch (e) { print(e); }
+        try { print(this.value()); } catch (e) { print(e); }
+    }
+}
+fn main() { new Box().probe(new Box()); })");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "7\n8\n-3\n-3\n-3\n-3\n-3\n");
+}
+
+TEST_CASE("An abstract class can defer a protected method's public interface contract", "[compiler][contracts]") {
+    const Sources sources;
+    const auto entry = sources.write("entry.sl", R"(interface Reader { fn read() -> int; }
+class Base { protected fn read() -> int { return 1; } }
+abstract class Middle extends Base implements Reader {}
+class Concrete extends Middle { public fn read() -> int { return 2; } }
+fn main() {
+    let m: Middle = new Concrete();
+    let r: Reader = m;
+    print(m.read());
+    print(r.read());
+})");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "2\n2\n");
+}
+
+TEST_CASE("A deferred interface contract preserves a narrower inherited result", "[compiler][contracts]") {
+    const Sources sources;
+    const auto entry = sources.write("entry.sl", R"(class Animal {}
+class Dog extends Animal {}
+interface Factory { fn make() -> Animal; }
+class Base { protected fn make() -> Dog { return new Dog(); } }
+abstract class Middle extends Base implements Factory {}
+class Concrete extends Middle { fn make() -> Dog { return new Dog(); } }
+fn main() {
+    let m: Middle = new Concrete();
+    let dog: Dog = m.make();
+    print(dog is Dog);
+})");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "1\n");
+}
+
 TEST_CASE("Static members, overloads and covariant overrides share the source language", "[compiler][oop]") {
     const Sources sources;
     const auto entry = sources.write("entry.sl", R"(class Base {
@@ -201,6 +324,12 @@ TEST_CASE("OOP modifiers and incomplete contracts are checked before execution",
     };
     reject("interface I { fn run() -> int; } class C implements I {} fn main() {}",
            "missing compatible implementation of 'I.run'");
+    reject("interface I { fn run(); } class A { protected fn run() {} } "
+           "abstract class B extends A implements I {} class C extends B {} fn main() {}",
+           "missing compatible implementation of 'I.run'");
+    reject("interface I { fn run(); } class A { protected final fn run() {} } "
+           "abstract class B extends A implements I {} fn main() {}",
+           "cannot override final method 'run'");
     reject("interface I { fn run(); } abstract class A extends B implements I {} class B extends A {} fn main() {}",
            "inheritance cycle");
     reject("abstract class A implements Missing {} fn main() {}", "unknown interface 'Missing'");

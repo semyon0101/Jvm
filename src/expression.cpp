@@ -92,10 +92,16 @@ Expr expression(Parser& parser, int minimum) {
             return left;
         }
         Expr combined{ExprKind::Binary, parser.take(), {}};
+        // In operator position only, adjacent '>' and '=' form one comparison.
+        auto& op = combined.token;
+        if (op.text == ">" && parser.peek().line == op.line && parser.peek().column == op.column + 1
+            && parser.match("=")) {
+            op.text = ">=";
+        }
         combined.operands.push_back(std::move(left));
         if (binary->instruction == "is" || binary->instruction == "cast") {
             combined.kind = ExprKind::TypeCheck;
-            combined.operands.push_back({ExprKind::Name, parser.type_name(), {}});
+            combined.operands.push_back({ExprKind::Name, parser.type_name(/*allow_comparison=*/true), {}});
         } else {
             combined.operands.push_back(expression(parser, binary->precedence + 1));
         }

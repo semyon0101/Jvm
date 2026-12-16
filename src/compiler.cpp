@@ -13,27 +13,9 @@ namespace {
 using namespace language;
 using language::Class;
 using language::Function;
-using Modules = std::map<std::string, Module>;
 
 std::string class_name(const Class& type) {
     return type.module + "." + type.name.text;
-}
-
-std::string qualified_name(const Module& module, std::string_view name) {
-    return name.find('.') == std::string_view::npos ? module.name + "." + std::string(name) : std::string(name);
-}
-
-const Class* lookup_class(const Modules& modules, std::string_view name) {
-    const auto dot = name.find('.');
-    if (dot == std::string_view::npos) {
-        return nullptr;
-    }
-    const auto module = modules.find(std::string(name.substr(0, dot)));
-    if (module == modules.end()) {
-        return nullptr;
-    }
-    const auto type = module->second.classes.find(std::string(name.substr(dot + 1)));
-    return type == module->second.classes.end() ? nullptr : &type->second;
 }
 
 const Class* visible_class(const Modules& modules, const Module& module, std::string_view name) {
@@ -42,10 +24,6 @@ const Class* visible_class(const Modules& modules, const Module& module, std::st
         return nullptr;
     }
     return type;
-}
-
-bool is_template(const Class& type) {
-    return type.type_parameter && !type.type_argument;
 }
 
 void normalize_class(Modules& modules, const Module& module, Class& type);
@@ -311,15 +289,23 @@ void validate(Modules& modules) {
                 });
             };
             if (type->is_abstract && !type->is_interface && !type->methods.contains(key)
-                && (!implementation || (implementation->modifiers.is_abstract && !satisfies(implementation)))) {
-                const auto best = std::ranges::find_if(overloads, [&](const Function* candidate) {
-                    return satisfies(candidate) && (!implementation || compatible_result(*candidate, *implementation));
-                });
-                if (best == overloads.end()) {
-                    parser.error(type->name, "incompatible interface result types for '" + overloads.front()->name.text
-                                 + "'. Declare an explicit compatible override");
+                && (!implementation || implementation->modifiers.access == Access::Protected
+                    || (implementation->modifiers.is_abstract && !satisfies(implementation)))) {
+                // Inherit the public obligation, never the protected implementation's body.
+                auto requirement = *overloads.front();
+                if (implementation && satisfies(implementation)) {
+                    requirement.result = implementation->result;
+                } else {
+                    const auto best = std::ranges::find_if(overloads, [&](const Function* candidate) {
+                        return satisfies(candidate) && (!implementation || compatible_result(*candidate, *implementation));
+                    });
+                    if (best == overloads.end()) {
+                        parser.error(type->name, "incompatible interface result types for '" + requirement.name.text
+                                     + "'. Declare an explicit compatible override");
+                    }
+                    requirement.result = (*best)->result;
                 }
-                implementation = &type->methods.emplace(key, **best).first->second;
+                implementation = &type->methods.emplace(key, std::move(requirement)).first->second;
             }
             if (!implementation || implementation->modifiers.is_static
                 || implementation->modifiers.access != Access::Public
@@ -383,7 +369,7 @@ public:
     Generator(const Module& module, Modules& modules, const Function& function,
               const Class* owner, std::map<std::string, std::size_t>& imports)
         : module_(module), modules_(modules), function_(function), owner_(owner),
-          parser_(module, function.body.value_or(0)), imports_(imports) {
+          parser_(module, function.body.value_or(0), modules), imports_(imports) {
         scopes_.emplace_back();
         if (owner && !function.modifiers.is_static) {
             const Token receiver{TokenKind::Name, "this", function.name.line, function.name.column};
@@ -1143,7 +1129,7 @@ void Generator::initialize_fields(const Class& type, bool is_static) {
     });
     for (const auto* field : fields) {
         const auto& declaration = field->declaration;
-        Parser source(module_, *field->initializer);
+        Parser source(module_, *field->initializer, modules_);
         if (!is_static) {
             emit(declaration.name, "load 0");
         }
@@ -1240,13 +1226,19 @@ void Generator::write_initializer(std::ostream& output, const Class& type) {
 }
 
 void Generator::check_parameters() {
-    for (const auto& parameter : function_.parameters) {
-        const auto& argument = local(parameter.name);
+    const auto check = [&](const Local& argument, const Token& where) {
         if (!argument.type.empty()) {
-            emit(parameter.name, "load " + std::to_string(argument.index));
-            check_value(argument.type, parameter.name);
-            emit(parameter.name, "store " + std::to_string(argument.index));
+            emit(where, "load " + std::to_string(argument.index));
+            check_value(argument.type, where);
+            emit(where, "store " + std::to_string(argument.index));
         }
+    };
+    // Private and super calls bypass invoke. An argument can even free the receiver.
+    if (const auto* receiver = find_local("this")) {
+        check(*receiver, function_.name);
+    }
+    for (const auto& parameter : function_.parameters) {
+        check(local(parameter.name), parameter.name);
     }
 }
 
