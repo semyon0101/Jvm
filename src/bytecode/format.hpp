@@ -28,7 +28,7 @@ inline constexpr InstructionSpec instructions[] = {
     {"putfield", Opcode::PutField, Operand::MemberName},
     {"new", Opcode::New, Operand::Symbol},
     {"is", Opcode::Is, Operand::Symbol}, {"cast", Opcode::Cast, Operand::Symbol},
-    {"checkint", Opcode::CheckInt}, {"checkarray", Opcode::CheckArray},
+    {"isint", Opcode::IsInt}, {"checkint", Opcode::CheckInt}, {"checkarray", Opcode::CheckArray},
     {"allocarray", Opcode::AllocTypedArray, Operand::ArrayElement},
     {"checktypedarray", Opcode::CheckTypedArray, Operand::ArrayElement},
     {"isarray", Opcode::IsArray}, {"istypedarray", Opcode::IsTypedArray, Operand::ArrayElement},

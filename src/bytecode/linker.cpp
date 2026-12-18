@@ -300,6 +300,25 @@ LinkedProgram link(std::vector<Module> modules) {
         for (const auto& function : module.functions) {
             for (const auto& ref : function.references) {
                 auto& instruction = functions[index].code[ref.instruction];
+                if (instruction.opcode == Opcode::Try) {
+                    const auto& spelling = ref.symbol;
+                    if (spelling == "int") {
+                        instruction.exception_filter.kind = ExceptionKind::Integer;
+                    } else if (spelling == "array") {
+                        instruction.exception_filter.kind = ExceptionKind::Array;
+                    } else if (spelling.ends_with("[]")) {
+                        instruction.exception_filter = {ExceptionKind::TypedArray,
+                            link_array_element(module, instruction, spelling.substr(0, spelling.size() - 2),
+                                               class_indices, array_indices, array_elements, exported_types)};
+                    } else if (spelling != "any") {
+                        const auto type = class_indices.find(qualified_name(module, spelling));
+                        if (type == class_indices.end()) {
+                            fail(module.source, instruction.line, "undefined exception type '" + spelling + "'");
+                        }
+                        instruction.exception_filter = {ExceptionKind::Object, type->second.id};
+                    }
+                    continue;
+                }
                 if (instruction.opcode == Opcode::Call) {
                     const auto& table = qualified(ref.symbol) ? imports : local_indices[module_id];
                     const auto target = table.find(ref.symbol);

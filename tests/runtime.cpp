@@ -511,3 +511,64 @@ end
     CHECK(output.str() == "0\n");
     CHECK(statistics.reclaimed_blocks == 1);
 }
+
+TEST_CASE("Handwritten SVM filters exceptions by resolved type", "[runtime][exceptions]") {
+    std::ostringstream out;
+    CHECK(run_source(R"(svm 1
+module app
+class Error
+end
+class Child extends Error
+end
+func main 0 0
+try 9 Error
+try 6 int
+new Child
+throw
+endtry
+halt
+drop
+halt
+endtry
+is Child
+write
+halt
+end
+)", out) == 0);
+    CHECK(out.str() == "1\n");
+    CHECK_THROWS_WITH(run_source("svm 1\nmodule app\nfunc main 0 0\ntry 3 Missing\nendtry\nhalt\nhalt\nend\n", out),
+        Catch::Matchers::ContainsSubstring("undefined exception type 'Missing'"));
+    CHECK_THROWS_WITH(run_source("svm 1\nmodule app\nfunc main 0 0\ntry 3 int extra\nendtry\nhalt\nhalt\nend\n", out),
+        Catch::Matchers::ContainsSubstring("try expects TARGET [TYPE]"));
+    CHECK_THROWS_WITH(run_source("svm 1\nmodule app\nfunc main 0 0\npush 1\nallocarray int\nthrow\nend\n", out),
+        Catch::Matchers::ContainsSubstring("uncaught exception: int[] (reference #"));
+}
+
+TEST_CASE("Host bad_alloc reaches integer handler without allocating an exception object", "[runtime][exceptions]") {
+    struct FailingBuffer : std::streambuf {
+        int_type overflow(int_type) override { throw std::bad_alloc{}; }
+    } buffer;
+    std::ostream output(&buffer);
+    output.exceptions(std::ios::badbit);
+    std::istringstream input;
+    std::istringstream source(R"(svm 1
+module app
+class Error
+end
+func main 0 0
+try 9 int
+try 6 Error
+push 1
+write
+endtry
+halt
+halt
+halt
+endtry
+push -1
+mul
+ret
+end
+)");
+    CHECK(svm::run(svm::load_program(source), input, output) == 7);
+}

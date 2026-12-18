@@ -1,5 +1,6 @@
 #include "module.hpp"
 #include "format.hpp"
+#include "fault.hpp"
 
 #include <algorithm>
 #include <array>
@@ -138,11 +139,28 @@ void read_instruction(Reader& reader, ParsedFunction& function) {
             reader.error(spec->opcode == Opcode::Call ? "'call' expects one function name" : "'" + name + "' expects one name");
         }
         function.references.push_back({function.body.code.size(), reader.tokens[1]});
+    } else if (spec->opcode == Opcode::Try) {
+        if (reader.tokens.size() < 2 || reader.tokens.size() > 3
+            || (reader.tokens.size() == 3 && !array_element_name(reader.tokens[2]))) {
+            reader.error("try expects TARGET [TYPE]");
+        }
+        operand = reader.number(1);
+        if (reader.tokens.size() == 3) {
+            function.references.push_back({function.body.code.size(), reader.tokens[2]});
+        }
     } else {
         if (reader.tokens.size() != 2) {
             reader.error("'" + name + "' expects one integer operand");
         }
-        operand = reader.number(1);
+        if (spec->operand == Operand::Value && reader.tokens[1].starts_with("Fault.")) {
+            const auto code = parse_fault_constant(reader.tokens[1]);
+            if (!code) {
+                reader.error("unknown fault constant '" + reader.tokens[1] + "'");
+            }
+            operand = *code;
+        } else {
+            operand = reader.number(1);
+        }
         if (spec->operand == Operand::Local
             && (operand < 0 || std::cmp_greater_equal(operand, function.body.local_count))) {
             reader.error("local index out of range: " + reader.tokens[1]);

@@ -151,6 +151,7 @@ private:
     std::optional<std::string> builtin(const std::string& name, const Expr& expr);
     std::string call_function(const Expr& expr, const Function& function, std::string target, bool external = false);
     bool statement(const Statement& statement);
+    bool try_statement(const Statement& statement);
     bool block(const Statement& body, bool new_scope = true, std::size_t start = 0);
 
     const Module& module_;

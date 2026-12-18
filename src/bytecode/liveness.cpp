@@ -18,8 +18,8 @@ struct Predecessor {
 };
 
 bool within_scratch_budget(const Function& function) {
-    // At most three incoming edges per instruction on average. Account for
-    // vector capacity growth, the worklist, visited tags, use lists and site indices.
+    // Account for normal edges, the worklist, visited tags, use lists and site indices.
+    // Exceptional edges have a separate budget because multiple filters can be skipped.
     constexpr auto per_instruction = sizeof(std::vector<Predecessor>)
         + 6 * sizeof(Predecessor) + 6 * sizeof(std::size_t);
     const auto local_lists = function.local_count * sizeof(std::vector<std::size_t>);
@@ -62,6 +62,8 @@ using Predecessors = std::vector<std::vector<Predecessor>>;
 Predecessors build_predecessors(const Function& function) {
     const auto& code = function.code;
     Predecessors predecessors(code.size());
+    std::size_t exceptional_edges = 0;
+    constexpr auto edge_limit = scratch_budget / (2 * sizeof(Predecessor));
     for (std::size_t pc = 0; pc < code.size(); ++pc) {
         const auto& instruction = code[pc];
         const auto add = [&](std::size_t target, bool exceptional = false) {
@@ -83,8 +85,17 @@ Predecessors build_predecessors(const Function& function) {
         }
         // The loader has already resolved and validated the enclosing try scope.
         // An exception observes the state before a possible local write.
-        if (instruction.scope && can_dispatch_exception(instruction.opcode)) {
-            add(static_cast<std::size_t>(code.at(*instruction.scope).operand), true);
+        if (can_dispatch_exception(instruction.opcode)) {
+            for (auto scope = instruction.scope; scope; scope = code.at(*scope).scope) {
+                if (++exceptional_edges > edge_limit) {
+                    throw std::runtime_error("exceptional edge budget exceeded in '" + function.name + "'");
+                }
+                const auto& handler = code.at(*scope);
+                add(static_cast<std::size_t>(handler.operand), true);
+                if (handler.exception_filter.kind == ExceptionKind::Any) {
+                    break;
+                }
+            }
         }
     }
     return predecessors;

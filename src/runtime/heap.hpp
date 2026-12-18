@@ -30,6 +30,9 @@ public:
     void write_cell(Value reference, Word index, Value value);
     HeapBlock& object(Value value, std::size_t class_index);
     bool is_instance(Value value, std::size_t class_index);
+    bool valid_exception(Value value) const;
+    bool matches_exception(Value value, ExceptionFilter filter) const;
+    std::string describe_exception(Value value) const;
     Value& field(Value value, const FieldRef& ref);
 
 private:

@@ -477,3 +477,27 @@ TEST_CASE("Directories cannot be opened as entry or imported source modules", "[
     CHECK_THROWS_WITH(svm::compile_source_file(directory), diagnostic);
     CHECK_THROWS_WITH(svm::compile_source_file(entry), diagnostic);
 }
+
+TEST_CASE("SL fault constants name integers without requiring objects", "[compiler][exceptions]") {
+    const Sources sources;
+    const auto entry = sources.write("entry.sl", R"(fn main() {
+    try { print(1 / 0); } catch (e: int) { print(e == Fault.DivisionByZero); }
+    try { throw Fault.Allocation; } catch (e: int) { print(e == Fault.Allocation); }
+    print(Fault.HeapIndex);
+    print(Fault.InvalidReference);
+    print(Fault.InvalidType);
+    print(Fault.Input);
+    print(Fault.Output);
+})");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "1\n1\n-2\n-3\n-4\n-5\n-6\n");
+    const auto reject = [&](std::string_view source, std::string_view message) {
+        CHECK_THROWS_WITH(svm::compile_source_file(sources.write("entry.sl", source)),
+            Catch::Matchers::ContainsSubstring(std::string(message)));
+    };
+    reject("fn main() { print(Fault.Missing); }", "unknown fault constant 'Fault.Missing'");
+    reject("fn main() { Fault.Input = 3; }", "expected a writable local");
+    reject("fn main() { let Fault = 3; }", "expected an identifier");
+}

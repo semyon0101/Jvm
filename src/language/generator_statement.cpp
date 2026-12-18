@@ -129,28 +129,10 @@ bool Generator::statement(const Statement& syntax) {
             return true;
         }
         case StatementKind::Try: {
-            const auto handler = emit(first, Opcode::Try);
-            const bool try_terminated = block(syntax.blocks.front());
-            // The loader needs a matching endtry even if the protected block terminates.
-            emit(first, Opcode::Endtry);
-            std::optional<std::size_t> end;
-            if (!try_terminated) {
-                end = emit(first, Opcode::Jmp);
-            }
-            patch_here(handler);
-            const auto& name = syntax.name;
-            scopes_.open();
-            const auto error = declare(name, "int");
-            emit(name, Opcode::Store, static_cast<Word>(error.index));
-            const bool catch_terminated = block(syntax.blocks[1], false);
-            scopes_.close();
-            if (end) {
-                patch_here(*end);
-            }
-            return try_terminated && catch_terminated;
+            return try_statement(syntax);
         }
         case StatementKind::Throw:
-            require_type("int", generate(expressions.front()), first);
+            generate(expressions.front());
             emit(first, Opcode::Throw);
             return true;
         case StatementKind::Return: {
@@ -198,6 +180,67 @@ bool Generator::statement(const Statement& syntax) {
             break;
     }
     return false;
+}
+
+bool Generator::try_statement(const Statement& syntax) {
+    const auto& token = syntax.token;
+    const auto count = syntax.blocks.size() - 1;
+    std::vector<std::string> types;
+    for (std::size_t i = 1; i <= count; ++i) {
+        const auto& clause = syntax.blocks[i];
+        auto type = clause.annotation.empty() ? std::string("int")
+            : value_type(modules_, module_, clause.annotation, clause.name, parser_, owner_);
+        for (const auto& earlier : types) {
+            if (earlier.empty() || subtype(modules_, type, earlier)) {
+                parser_.error(clause.name, "unreachable catch: an earlier handler covers this type");
+            }
+        }
+        types.push_back(std::move(type));
+    }
+
+    // The first source handler is innermost and is therefore tested first.
+    std::vector<std::size_t> handlers(count);
+    for (std::size_t i = count; i-- > 0;) {
+        handlers[i] = emit(token, Opcode::Try);
+        if (emitting_) {
+            references_.emplace(handlers[i], types[i].empty() ? "any" : types[i]);
+        }
+    }
+    const bool try_terminated = block(syntax.blocks.front());
+    std::vector<std::size_t> exits;
+    std::vector<std::size_t> entries(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        emit(token, Opcode::Endtry);
+        if (i == 0 && !try_terminated) {
+            exits.push_back(emit(token, Opcode::Jmp));
+        }
+        patch_here(handlers[i]);
+        if (count > 1) {
+            // Exit the remaining sibling handlers before executing the catch body.
+            entries[i] = emit(token, Opcode::Jmp);
+        }
+    }
+
+    bool terminated = try_terminated;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (count > 1) {
+            patch_here(entries[i]);
+        }
+        const auto& clause = syntax.blocks[i + 1];
+        scopes_.open();
+        const auto error = declare(clause.name, types[i]);
+        emit(clause.name, Opcode::Store, static_cast<Word>(error.index));
+        const bool catch_terminated = block(clause, false);
+        scopes_.close();
+        terminated = terminated && catch_terminated;
+        if (!catch_terminated && i + 1 < count) {
+            exits.push_back(emit(token, Opcode::Jmp));
+        }
+    }
+    for (const auto exit : exits) {
+        patch_here(exit);
+    }
+    return terminated;
 }
 
 void Generator::initialize_fields(const Class& type, bool is_static) {
@@ -358,6 +401,11 @@ void Generator::write_code(std::ostream& output, const std::string& name) {
         case bytecode::Operand::Local:
         case bytecode::Operand::Target:
             output << ' ' << instruction.operand;
+            if (instruction.opcode == Opcode::Try) {
+                if (const auto filter = references_.find(i); filter != references_.end()) {
+                    output << ' ' << filter->second;
+                }
+            }
             break;
         case bytecode::Operand::Symbol:
         case bytecode::Operand::MemberName:

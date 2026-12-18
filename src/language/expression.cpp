@@ -1,5 +1,6 @@
 #include "expression.hpp"
 #include "lexer.hpp"
+#include "fault.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -18,6 +19,17 @@ void append(Parser& parser, Expr& expression, Expr operand) {
 Expr primary(Parser& parser) {
     auto token = parser.take();
     if (token.kind == TokenKind::Number || token.text == "true" || token.text == "false") {
+        return {ExprKind::Literal, std::move(token), {}};
+    }
+    if (token.text == "Fault") {
+        parser.expect(".");
+        auto member = parser.name();
+        const auto name = token.text + "." + member.text;
+        const auto code = parse_fault_constant(name);
+        if (!code) {
+            parser.error(member, "unknown fault constant '" + name + "'");
+        }
+        token.text = std::to_string(*code);
         return {ExprKind::Literal, std::move(token), {}};
     }
     if (token.text == "(") {

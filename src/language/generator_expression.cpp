@@ -267,14 +267,16 @@ std::string Generator::generate(const Expr& expr) {
                 check_value(type, token);
                 return type;
             }
-            if (type == "array") {
+            if (type == "int") {
+                emit(token, Opcode::IsInt);
+            } else if (type == "array") {
                 emit(token, Opcode::IsArray);
             } else if (type.ends_with("[]")) {
                 emit_symbol(token, Opcode::IsTypedArray, type.substr(0, type.size() - 2));
             } else if (lookup_class(modules_, type)) {
                 emit_symbol(token, Opcode::Is, type);
             } else {
-                parser_.error(target, "type test requires a class, interface or array");
+                parser_.error(target, "type test requires int, a class, interface or array");
             }
             return "int";
         }

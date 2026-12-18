@@ -247,3 +247,149 @@ TEST_CASE("Nested scopes preserve shadowed locals across exception and continue"
     CHECK(output.str() == "77\n");
     CHECK(statistics.reclaimed_blocks == 70);
 }
+
+TEST_CASE("Typed catches select the first compatible handler across calls", "[compiler][exceptions]") {
+    const Sources sources;
+    sources.write("errors.sl", R"(export interface Problem { fn code() -> int; }
+export class Base implements Problem { fn code() -> int { return 11; } }
+export class Detail extends Base { fn code() -> int { return 22; } }
+export fn fail() { throw new Detail(); })");
+    const auto entry = sources.write("entry.sl", R"(import errors;
+class Other {}
+fn main() {
+    try { errors.fail(); }
+    catch (e: Other) { print(99); }
+    catch (e: errors.Problem) { print(e.code()); }
+    catch (e: any) { print(98); }
+    try { print(1 / 0); }
+    catch (e: errors.Base) { print(97); }
+    catch (code) { print(code); }
+    try { throw new int[1]; }
+    catch (e: int[]) { print(len(e)); }
+    catch (e: array) { print(96); }
+    try { throw array(2); }
+    catch (e: int[]) { print(95); }
+    catch (e: array) { print(len(e)); }
+    try { throw 7; } catch (e: any) { print(e is int); print(e as int); }
+    try { throw new Other(); } catch (e: any) { print(e is int); print(e is Other); }
+    try { try { throw new Other(); } catch (e) { print(94); } }
+    catch (e: Other) { print(33); }
+    try {
+        try { throw new Other(); }
+        catch (e: Other) { throw 44; }
+        catch (e: int) { print(93); }
+    } catch (e: int) { print(e); }
+    try {} catch (e: Other) { print(92); } catch (e: int) { print(91); }
+    print(55);
+})");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "22\n-1\n1\n2\n1\n7\n0\n1\n33\n44\n55\n");
+}
+
+TEST_CASE("Exception objects survive GC and preserve identity on rethrow", "[compiler][exceptions][gc]") {
+    const Sources sources;
+    const auto entry = sources.write("entry.sl", R"(class Error { field payload: int[] = new int[1]; }
+fn fail(e: Error) { let unused = array(32768); array(1); throw e; }
+fn main() {
+    let original = new Error(); original.payload[0] = 123;
+    let only_outer = new int[1]; only_outer[0] = 456;
+    try {
+        try { fail(original); } catch (e: int) { print(99); }
+    } catch (e: Error) {
+        array(32768); array(1);
+        print(e == original); print(e.payload[0]); print(only_outer[0]);
+        try { throw e; } catch (again: Error) { print(e == again); }
+    }
+    try { throw new Error(); } catch (e: Error) {
+        array(32768); array(1); e.payload[0] = 789; print(e.payload[0]);
+    }
+})");
+    std::istringstream input;
+    std::ostringstream output;
+    svm::HeapStatistics stats;
+    REQUIRE(svm::run_source_file(entry, input, output, &stats) == 0);
+    CHECK(output.str() == "1\n123\n456\n1\n789\n");
+    CHECK(stats.collections >= 2);
+}
+
+TEST_CASE("Allocation faults and freed exception references stay catchable as integers", "[compiler][exceptions]") {
+    const Sources sources;
+    const auto entry = sources.write("entry.sl", R"(class Error { field payload: int[] = new int[1]; }
+class TooLarge { field data: array = array(65537); }
+fn main() {
+    try { throw new TooLarge(); } catch (e: TooLarge) { print(99); } catch (e: int) { print(e); }
+    let error = new Error(); free(error);
+    try { throw error; } catch (e: Error) { print(98); } catch (e: int) { print(e); }
+    let other = new Error(); free(other.payload);
+    try { try { throw other; } catch (e: Error) { print(e.payload[0]); } }
+    catch (e: int) { print(e); }
+})");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "-7\n-3\n-3\n");
+}
+
+TEST_CASE("Static initialization preserves object failures for subsequent access", "[compiler][exceptions]") {
+    const Sources sources;
+    const auto entry = sources.write("entry.sl", R"(class Error { field code: int = 17; }
+fn fail() -> int { throw new Error(); }
+class Bad { static field value: int = fail(); }
+fn main() {
+    let first: any;
+    try { print(Bad.value); } catch (e: Error) { first = e; }
+    array(32768); array(1);
+    try { print(Bad.value); } catch (e: Error) { print(first == e); print(e.code); }
+})");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "1\n17\n");
+}
+
+TEST_CASE("Catch types are validated and uncaught objects have useful diagnostics", "[compiler][exceptions]") {
+    const Sources sources;
+    const auto reject = [&](std::string_view text, std::string_view message) {
+        const auto entry = sources.write("entry.sl", text);
+        CHECK_THROWS_WITH(svm::compile_source_file(entry), Catch::Matchers::ContainsSubstring(std::string(message)));
+    };
+    reject("fn main() { try {} catch (e: Missing) {} }", "unknown or unexported type");
+    reject("class Base {} class Child extends Base {} fn main() { try {} catch (e: Base) {} catch (e: Child) {} }",
+           "unreachable catch");
+    reject("fn main() { try {} catch (e: any) {} catch (e: int) {} }", "unreachable catch");
+    reject("fn main() { try {} catch (e: int) {} print(e); }", "unknown local");
+    const auto entry = sources.write("entry.sl", R"(class Error {}
+fn fail() { throw new Error(); }
+fn main() { try { fail(); } catch (e: int) {} })");
+    std::istringstream input;
+    std::ostringstream output;
+    CHECK_THROWS_WITH(svm::run_source_file(entry, input, output),
+        Catch::Matchers::ContainsSubstring("uncaught exception: entry.Error (reference #")
+        && Catch::Matchers::ContainsSubstring("entry.fail") && Catch::Matchers::ContainsSubstring("entry.main"));
+}
+
+TEST_CASE("Generic exception filters and handler loop exits compose", "[compiler][exceptions]") {
+    const Sources sources;
+    const auto entry = sources.write("entry.sl", R"(class Error<T, U> { field value: T; constructor(v: T) { this.value = v; } }
+fn main() {
+    let i = 0;
+    while (i < 3) {
+        i = i + 1;
+        try { throw new Error<int, array>(i); }
+        catch (e: Error<array, int>) { print(99); }
+        catch (e: Error<int, array>) {
+            print(e.value);
+            if (i == 1) { continue; }
+            break;
+        }
+        catch (e: any) { print(98); }
+    }
+    try { throw 7; } catch (e) { print(e); }
+})");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "1\n2\n7\n");
+}

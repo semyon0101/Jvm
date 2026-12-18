@@ -65,30 +65,36 @@ void call(std::vector<Frame>& frames, const Function& target, const Site& site) 
     const auto arguments = call_arguments(operands, target, site);
     Frame callee(target);
     std::ranges::copy(arguments, callee.locals.begin());
-    operands.resize(operands.size() - target.arity);
     frames.push_back(std::move(callee));
+    auto& caller_operands = frames[frames.size() - 2].operands;
+    caller_operands.resize(caller_operands.size() - target.arity);
 }
 
-bool dispatch_exception(std::vector<Frame>& frames, Word exception) {
-    const auto target = std::find_if(frames.rbegin(), frames.rend(), [](const Frame& frame) {
-        return !frame.handlers.empty();
-    });
-    if (target == frames.rend()) {
-        return false;
+bool dispatch_exception(std::vector<Frame>& frames, const Heap& heap, Value exception) {
+    for (std::size_t i = frames.size(); i-- > 0;) {
+        auto& frame = frames[i];
+        for (std::size_t j = frame.handlers.size(); j-- > 0;) {
+            auto& handler = frame.handlers[j];
+            const auto filter = frame.function->code[handler.opener].exception_filter;
+            if (!heap.matches_exception(exception, filter)) {
+                continue;
+            }
+            // The snapshot reserves space for the exception when the handler is installed.
+            // Unwinding and delivering the exception therefore require no allocation.
+            frame.pc = handler.target;
+            frame.operands = std::move(handler.operands);
+            frame.handlers.erase(frame.handlers.begin() + static_cast<std::ptrdiff_t>(j), frame.handlers.end());
+            frames.erase(frames.begin() + static_cast<std::ptrdiff_t>(i + 1), frames.end());
+            frame.operands.emplace_back(exception);
+            return true;
+        }
     }
-
-    frames.erase(target.base(), frames.end());
-    auto& frame = frames.back();
-    auto& handler = frame.handlers.back();
-    frame.pc = handler.target;
-    frame.operands = std::move(handler.operands);
-    frame.handlers.pop_back();
-    frame.operands.emplace_back(exception);
-    return true;
+    return false;
 }
 
-[[noreturn]] void uncaught(const std::vector<Frame>& frames, Word exception, const Site& site) {
-    std::string message = "uncaught exception: " + std::to_string(exception);
+[[noreturn]] void uncaught(const std::vector<Frame>& frames, const Heap& heap, Value exception,
+                           const Site& site) {
+    std::string message = "uncaught exception: " + heap.describe_exception(exception);
     for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame) {
         const auto& function = *frame->function;
         message += "\n  at " + function.name + " ("
@@ -143,6 +149,7 @@ int run(const Program& program, std::istream& input, std::ostream& output,
             }
         };
 
+        std::optional<Value> thrown;
         try {
             switch (instruction.opcode) {
                 case Opcode::Push:
@@ -249,8 +256,8 @@ int run(const Program& program, std::istream& input, std::ostream& output,
                         }
                         site.error("entry function must return an exit code between 0 and 255");
                     }
+                    frames[frames.size() - 2].operands.push_back(result);
                     frames.pop_back();
-                    frames.back().operands.push_back(result);
                     break;
                 }
                 case Opcode::GetField:
@@ -278,6 +285,9 @@ int run(const Program& program, std::istream& input, std::ostream& output,
                     frame.operands.push_back(value);
                     break;
                 }
+                case Opcode::IsInt:
+                    frame.operands.emplace_back(Word{std::holds_alternative<Word>(pop())});
+                    break;
                 case Opcode::CheckInt: {
                     const auto value = pop();
                     integer(value);
@@ -343,21 +353,28 @@ int run(const Program& program, std::istream& input, std::ostream& output,
                     frame.handlers.pop_back();
                     break;
                 case Opcode::Throw: {
-                    const auto code = pop_int();
-                    if (!dispatch_exception(frames, code)) {
-                        uncaught(frames, code, site);
+                    const auto value = pop();
+                    if (!heap.valid_exception(value)) {
+                        throw Fault{FaultCode::InvalidReference, "cannot throw an invalid or freed heap reference"};
                     }
+                    thrown = value;
                     break;
                 }
             }
         } catch (const Fault& fault) {
-            if (!dispatch_exception(frames, static_cast<Word>(fault.code))) {
+            const Value exception = static_cast<Word>(fault.code);
+            if (!dispatch_exception(frames, heap, exception)) {
                 site.error(fault.message);
             }
         } catch (const std::bad_alloc&) {
-            if (!dispatch_exception(frames, static_cast<Word>(FaultCode::Allocation))) {
-                site.error("memory allocation failed");
+            const Value exception = static_cast<Word>(FaultCode::Allocation);
+            if (!dispatch_exception(frames, heap, exception)) {
+                // Avoid building an allocating stack trace when host memory is exhausted.
+                throw;
             }
+        }
+        if (thrown && !dispatch_exception(frames, heap, *thrown)) {
+            uncaught(frames, heap, *thrown, site);
         }
     }
 }

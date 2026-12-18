@@ -114,6 +114,74 @@ bool Heap::is_instance(Value value, std::size_t class_index) {
     return std::holds_alternative<Reference>(value) && matches(block(value), class_index);
 }
 
+bool Heap::valid_exception(Value value) const {
+    const auto* ref = std::get_if<Reference>(&value);
+    return !ref || blocks_.contains(ref->id);
+}
+
+bool Heap::matches_exception(Value value, ExceptionFilter filter) const {
+    if (filter.kind == ExceptionKind::Any) {
+        return true;
+    }
+    const auto* ref = std::get_if<Reference>(&value);
+    if (!ref) {
+        return filter.kind == ExceptionKind::Integer;
+    }
+    const auto found = blocks_.find(ref->id);
+    if (found == blocks_.end()) {
+        return false;
+    }
+    const auto& storage = found->second;
+    switch (filter.kind) {
+        case ExceptionKind::Object: return matches(storage, filter.index);
+        case ExceptionKind::Array: return !storage.class_id;
+        case ExceptionKind::TypedArray: return !storage.class_id && storage.element_type == filter.index;
+        default: return false;
+    }
+}
+
+std::string Heap::describe_exception(Value value) const {
+    if (const auto* integer = std::get_if<Word>(&value)) {
+        auto description = std::to_string(*integer);
+        const auto name = fault_name(*integer);
+        if (!name.empty()) {
+            description += " (";
+            description += name;
+            description += ')';
+        }
+        return description;
+    }
+    const auto id = std::get<Reference>(value).id;
+    const auto found = blocks_.find(id);
+    if (found == blocks_.end()) {
+        return "invalid reference #" + std::to_string(id);
+    }
+    const auto& storage = found->second;
+    std::string type;
+    if (storage.class_id) {
+        type = classes_[*storage.class_id].name;
+    } else if (storage.element_type) {
+        auto element = elements_[*storage.element_type];
+        std::size_t dimensions = 1;
+        while (element.kind == ElementKind::TypedArray) {
+            ++dimensions;
+            element = elements_[element.index];
+        }
+        switch (element.kind) {
+            case ElementKind::Integer: type = "int"; break;
+            case ElementKind::Object: type = classes_[element.index].name; break;
+            case ElementKind::Array: type = "array"; break;
+            case ElementKind::TypedArray: break;
+        }
+        while (dimensions-- > 0) {
+            type += "[]";
+        }
+    } else {
+        type = "array";
+    }
+    return type + " (reference #" + std::to_string(id) + ")";
+}
+
 Value& Heap::field(Value value, const FieldRef& ref) {
     return object(value, ref.class_index).cells[ref.field_index];
 }

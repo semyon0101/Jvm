@@ -39,10 +39,16 @@ Statement statement(Parser& parser) {
         Statement result{StatementKind::Try, first};
         result.blocks.push_back(block(parser));
         parser.expect("catch");
-        parser.expect("(");
-        result.name = parser.name();
-        parser.expect(")");
-        result.blocks.push_back(block(parser));
+        do {
+            parser.expect("(");
+            auto name = parser.name();
+            auto annotation = parser.type();
+            parser.expect(")");
+            auto handler = block(parser);
+            handler.name = std::move(name);
+            handler.annotation = std::move(annotation);
+            result.blocks.push_back(std::move(handler));
+        } while (parser.match("catch"));
         return result;
     }
     Statement result{StatementKind::Expression, first};

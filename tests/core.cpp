@@ -517,3 +517,15 @@ TEST_CASE("Structured linking reports the module location for empty functions", 
     module.functions.front().body.code.clear();
     CHECK_THROWS_WITH(svm::link_program({module}), "app.svm:4: program has no instructions");
 }
+
+TEST_CASE("SVM push accepts named faults only as value operands", "[loader][exceptions]") {
+    const auto program = load("svm 1\nmodule app\nfunc main 0 0\npush Fault.DivisionByZero\nwrite\nhalt\nend\n");
+    std::istringstream input;
+    std::ostringstream output;
+    CHECK(svm::run(program, input, output) == 0);
+    CHECK(output.str() == "-1\n");
+    CHECK_THROWS_WITH(load("svm 1\nmodule app\nfunc main 0 0\npush Fault.Missing\nhalt\nend\n"),
+        "4: unknown fault constant 'Fault.Missing'");
+    CHECK_THROWS_WITH(load("svm 1\nmodule app\nfunc main 0 0\njmp Fault.Input\nhalt\nend\n"),
+        "4: invalid integer 'Fault.Input'");
+}

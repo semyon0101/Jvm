@@ -89,7 +89,7 @@ bool is_keyword(std::string_view text) {
         "fn", "extern", "class", "extends", "field", "import", "export", "let", "if", "else", "while", "break",
         "continue", "try", "catch", "throw", "return", "new", "this", "true", "false",
         "interface", "implements", "abstract", "final", "sealed", "permits", "constructor",
-        "public", "private", "protected", "static", "super", "is", "instanceof", "as",
+        "public", "private", "protected", "static", "super", "is", "instanceof", "as", "Fault",
     };
     return std::ranges::find(words, text) != std::end(words);
 }

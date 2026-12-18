@@ -22,8 +22,15 @@ enum class Opcode {
     Eq, Ne, Lt, Le, Gt, Ge,
     Jmp, Jz, Read, Write, Halt,
     Call, Invoke, Ret, Alloc, New, GetField, PutField, Is, Cast, Gload, Gstore,
-    CheckInt, CheckArray, AllocTypedArray, CheckTypedArray, IsArray, IsTypedArray,
+    IsInt, CheckInt, CheckArray, AllocTypedArray, CheckTypedArray, IsArray, IsTypedArray,
     Free, Hload, Hstore, Hlen, Try, Endtry, Throw,
+};
+
+enum class ExceptionKind { Any, Integer, Object, Array, TypedArray };
+
+struct ExceptionFilter {
+    ExceptionKind kind = ExceptionKind::Any;
+    std::size_t index = 0;
 };
 
 struct Instruction {
@@ -31,6 +38,7 @@ struct Instruction {
     Word operand;
     std::size_t line;
     std::optional<std::size_t> scope = std::nullopt;
+    ExceptionFilter exception_filter = {};
 };
 
 struct LocalRootMap {
