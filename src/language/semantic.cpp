@@ -144,8 +144,7 @@ void validate(Modules& modules) {
             const auto* inherited = implementation && implementation->modifiers.access != Access::Private
                 ? implementation : nullptr;
             if (type->is_abstract && !type->is_interface && !type->methods.contains(key)
-                && (!inherited || inherited->modifiers.access == Access::Protected
-                    || (inherited->modifiers.is_abstract && !satisfies(inherited)))) {
+                && (!inherited || inherited->modifiers.access == Access::Protected || !satisfies(inherited))) {
                 if (inherited && inherited->modifiers.is_final) {
                     parser.error(type->name, "cannot override final method '" + inherited->name.text + "'");
                 }

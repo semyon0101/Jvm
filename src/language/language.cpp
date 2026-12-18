@@ -311,6 +311,10 @@ Module read_module(const std::filesystem::path& path) {
     if (!valid_identifier(name) || is_keyword(name)) {
         throw std::runtime_error(filename + ": invalid module name in filename");
     }
+    std::error_code error;
+    if (std::filesystem::is_directory(path, error) || error) {
+        throw std::runtime_error(filename + ": cannot open source file");
+    }
     std::ifstream input(path);
     if (!input) {
         throw std::runtime_error(filename + ": cannot open source file");

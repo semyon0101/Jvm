@@ -426,3 +426,69 @@ abstract class B extends A implements library.I {}
 fn main() {})");
     CHECK_THROWS_WITH(svm::compile_source_file(entry), Catch::Matchers::ContainsSubstring("entry.sl:3:16: cannot override final method"));
 }
+
+TEST_CASE("An abstract class can defer a covariant public interface override", "[compiler][oop][regression]") {
+    const Sources sources;
+    const std::string base = R"(class Animal {}
+class Dog extends Animal {}
+interface I { fn make() -> Dog; }
+class Base { public fn make() -> Animal { return new Animal(); } }
+abstract class Mid extends Base implements I {}
+)";
+    const auto entry = sources.write("entry.sl", base + R"(class Child extends Mid {
+    public fn make() -> Dog { return new Dog(); }
+    fn original() -> Animal { return super.make(); }
+}
+fn main() {
+    let child = new Child();
+    let mid: Mid = child;
+    let dog: Dog = mid.make();
+    print(dog is Dog);
+    print(child.original() is Dog);
+})");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "1\n0\n");
+
+    sources.write("entry.sl", base + "class Child extends Mid {} fn main() {}");
+    CHECK_THROWS_WITH(svm::compile_source_file(entry),
+                      Catch::Matchers::ContainsSubstring("entry.sl:6:7: missing compatible implementation of 'I.make'"));
+}
+
+TEST_CASE("Deferred public overrides preserve final, static and result constraints", "[compiler][oop][regression]") {
+    const Sources sources;
+    const auto reject = [&](const std::string& method, const char* message) {
+        const auto entry = sources.write("entry.sl", "class Animal {} class Dog extends Animal {} "
+            "interface I { fn make() -> Dog; } class Base { public " + method + " } "
+            "abstract class Mid extends Base implements I {} fn main() {}");
+        CHECK_THROWS_WITH(svm::compile_source_file(entry), Catch::Matchers::ContainsSubstring(message));
+    };
+    reject("final fn make() -> Animal { return new Animal(); }", "cannot override final method 'make'");
+    reject("static fn make() -> Animal { return new Animal(); }", "incompatible override of 'make'");
+    reject("fn make() -> int { return 1; }", "incompatible interface result types for 'make'");
+}
+
+TEST_CASE("A base constructor call must be the first top-level statement", "[compiler][oop][regression]") {
+    const Sources sources;
+    const auto reject = [&](const std::string& body, const std::string& base = "") {
+        CAPTURE(body);
+        const auto entry = sources.write("entry.sl", "class Base { " + base + " }\n"
+            "class Child extends Base { constructor() { " + body + " } } fn main() {}");
+        CHECK_THROWS_WITH(svm::compile_source_file(entry),
+                          Catch::Matchers::ContainsSubstring("super(...) must be the first statement of a constructor"));
+    };
+    reject("let x = 1; super();");
+    reject("let x = 1; super(x);", "constructor(x: int) {}");
+    reject("if (1) { super(); }");
+    reject("while (0) { super(); }");
+    reject("{ super(); }");
+    reject("super(); super();");
+    reject("super(super());");
+    reject("try {} catch (e) { super(); }");
+    reject("let x = super();");
+
+    const auto entry = sources.write("entry.sl", "fn main() { super(); }");
+    CHECK_THROWS_WITH(svm::compile_source_file(entry),
+                      Catch::Matchers::ContainsSubstring("super(...) is only allowed in a constructor"));
+}

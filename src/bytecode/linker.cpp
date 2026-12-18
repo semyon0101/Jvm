@@ -214,7 +214,7 @@ LinkedProgram link(std::vector<Module> modules) {
         for (auto& function : module.functions) {
             // Recompute protected regions even when modules are supplied through
             // the structured linking API. Root analysis depends on this information.
-            validate_body(function.body, function.body.line);
+            validate_body(function.body, module.source, function.body.line);
             const auto& qualified_name = function.body.name;
             const auto name = qualified_name.substr(module.name.size() + 1);
             if (!locals.emplace(name, functions.size()).second) {

@@ -37,17 +37,23 @@ public:
 
 private:
     std::size_t emit(const Token& token, Opcode opcode, Word operand = 0) {
-        code_.push_back({opcode, operand, token.line});
-        return code_.size() - 1;
+        const auto index = code_.size();
+        if (emitting_) {
+            code_.push_back({opcode, operand, token.line});
+        }
+        return index;
     }
 
     void emit_symbol(const Token& token, Opcode opcode, std::string symbol) {
-        const auto index = emit(token, opcode);
-        references_.emplace(index, std::move(symbol));
+        if (emitting_) {
+            references_.emplace(emit(token, opcode), std::move(symbol));
+        }
     }
 
     void patch(std::size_t instruction, std::size_t target) {
-        code_[instruction].operand = static_cast<Word>(target);
+        if (emitting_) {
+            code_[instruction].operand = static_cast<Word>(target);
+        }
     }
 
     void patch_here(std::size_t instruction) {
@@ -55,7 +61,7 @@ private:
     }
 
     Local declare(const Token& name, std::string type, bool check_on_read = false) {
-        return scopes_.declare(name, std::move(type), check_on_read);
+        return scopes_.declare(name, std::move(type), check_on_read, emitting_);
     }
 
     const Local* find_local(const std::string& name) const {
@@ -156,7 +162,7 @@ private:
         }
     }
 
-    bool block(const Statement& body, bool new_scope = true);
+    bool block(const Statement& body, bool new_scope = true, std::size_t start = 0);
 
     const Module& module_;
     Modules& modules_;
@@ -164,6 +170,7 @@ private:
     const Class* owner_;
     Parser parser_;
     std::map<std::string, std::size_t>& imports_;
+    bool emitting_ = true;
     std::vector<Instruction> code_;
     std::map<std::size_t, std::string> references_;
     Scopes scopes_;

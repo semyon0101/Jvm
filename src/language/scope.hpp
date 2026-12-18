@@ -12,7 +12,7 @@ struct Local {
     bool check_on_read = false;
 };
 
-// Each declaration receives a stable frame slot. Closed scopes retain their slot
+// Each declaration receives a stable frame slot. Closed scopes retain their reachable slot
 // history so an exception handler can clear every slot in its protected region.
 class Scopes {
 public:
@@ -24,7 +24,7 @@ public:
     std::size_t local_count() const { return local_count_; }
     std::size_t mark() const { return reference_slots_.size(); }
 
-    Local declare(const Token& name, std::string type, bool check_on_read = false);
+    Local declare(const Token& name, std::string type, bool check_on_read, bool reachable);
     const Local* find(const std::string& name) const;
     std::vector<std::size_t> leaving(std::size_t depth) const;
     std::span<const std::size_t> since(std::size_t mark) const {

@@ -9,13 +9,13 @@ std::size_t Scopes::allocate(const Token& token) {
     return local_count_++;
 }
 
-Local Scopes::declare(const Token& name, std::string type, bool check_on_read) {
+Local Scopes::declare(const Token& name, std::string type, bool check_on_read, bool reachable) {
     auto& scope = scopes_.back();
     if (scope.contains(name.text)) {
         diagnostics_.error(name, "duplicate local '" + name.text + "'");
     }
     Local local{allocate(name), std::move(type), check_on_read};
-    if (local.type != "int") {
+    if (reachable && local.type != "int") {
         reference_slots_.push_back(local.index);
     }
     scope.emplace(name.text, local);

@@ -6,21 +6,54 @@
 #include <ostream>
 
 namespace svm::language::detail {
+namespace {
 
-bool Generator::block(const Statement& body, bool new_scope) {
+bool is_super_call(const Expr& expr) {
+    return expr.kind == ExprKind::Call && expr.operands.front().kind == ExprKind::Name
+        && expr.operands.front().token.text == "super";
+}
+
+void check_super(const Parser& parser, const Expr& expr, const Expr* allowed) {
+    if (&expr != allowed && is_super_call(expr)) {
+        parser.error(expr.operands.front().token, "super(...) must be the first statement of a constructor");
+    }
+    for (const auto& operand : expr.operands) {
+        check_super(parser, operand, allowed);
+    }
+}
+
+void check_super(const Parser& parser, const Statement& statement, const Expr* allowed) {
+    for (const auto& expr : statement.expressions) {
+        check_super(parser, expr, allowed);
+    }
+    for (const auto& child : statement.blocks) {
+        check_super(parser, child, allowed);
+    }
+}
+
+}  // namespace
+
+bool Generator::block(const Statement& body, bool new_scope, std::size_t start) {
     if (new_scope) {
         scopes_.open();
     }
-    bool returns = false;
-    for (const auto& item : body.blocks) {
-        const bool statement_returns = statement(item);
-        returns = returns || statement_returns;
+    const bool was_emitting = emitting_;
+    bool terminated = false;
+    for (std::size_t i = start; i < body.blocks.size(); ++i) {
+        if (statement(body.blocks[i])) {
+            // Keep checking unreachable statements in their original lexical scope.
+            terminated = true;
+            emitting_ = false;
+        }
     }
     if (new_scope) {
-        clear_scopes(body.token, scopes_.depth() - 1);
+        if (emitting_) {
+            clear_scopes(body.token, scopes_.depth() - 1);
+        }
         scopes_.close();
     }
-    return returns;
+    emitting_ = was_emitting;
+    return terminated;
 }
 
 bool Generator::statement(const Statement& syntax) {
@@ -51,13 +84,18 @@ bool Generator::statement(const Statement& syntax) {
         case StatementKind::If: {
             require_type("int", generate(expressions.front()), first);
             const auto otherwise = emit(first, Opcode::Jz);
-            const bool then_returns = block(syntax.blocks.front());
+            const bool then_terminated = block(syntax.blocks.front());
             if (syntax.blocks.size() == 2) {
-                const auto end = emit(first, Opcode::Jmp);
+                std::optional<std::size_t> end;
+                if (!then_terminated) {
+                    end = emit(first, Opcode::Jmp);
+                }
                 patch_here(otherwise);
-                const bool else_returns = block(syntax.blocks[1]);
-                patch_here(end);
-                return then_returns && else_returns;
+                const bool else_terminated = block(syntax.blocks[1]);
+                if (end) {
+                    patch_here(*end);
+                }
+                return then_terminated && else_terminated;
             }
             patch_here(otherwise);
             break;
@@ -67,8 +105,9 @@ bool Generator::statement(const Statement& syntax) {
             require_type("int", generate(expressions.front()), first);
             const auto exit = emit(first, Opcode::Jz);
             loops_.push_back({head, scopes_.depth(), {}});
-            block(syntax.blocks.front());
-            patch(emit(first, Opcode::Jmp), head);
+            if (!block(syntax.blocks.front())) {
+                patch(emit(first, Opcode::Jmp), head);
+            }
             patch_here(exit);
             for (const auto branch : loops_.back().exits) {
                 patch_here(branch);
@@ -81,6 +120,9 @@ bool Generator::statement(const Statement& syntax) {
             if (loops_.empty()) {
                 parser_.error(first, first.text + " outside a loop");
             }
+            if (!emitting_) {
+                return true;
+            }
             clear_scopes(first, loops_.back().scope_depth);
             const auto branch = emit(first, Opcode::Jmp);
             if (syntax.kind == StatementKind::Break) {
@@ -88,14 +130,18 @@ bool Generator::statement(const Statement& syntax) {
             } else {
                 patch(branch, loops_.back().head);
             }
-            break;
+            return true;
         }
         case StatementKind::Try: {
             const auto handler = emit(first, Opcode::Try);
             const auto first_slot = scopes_.mark();
-            const bool try_returns = block(syntax.blocks.front());
+            const bool try_terminated = block(syntax.blocks.front());
+            // The loader needs a matching endtry even if the protected block terminates.
             emit(first, Opcode::Endtry);
-            const auto end = emit(first, Opcode::Jmp);
+            std::optional<std::size_t> end;
+            if (!try_terminated) {
+                end = emit(first, Opcode::Jmp);
+            }
             patch_here(handler);
             const auto& name = syntax.name;
             scopes_.open();
@@ -104,11 +150,15 @@ bool Generator::statement(const Statement& syntax) {
             for (const auto slot : scopes_.since(first_slot)) {
                 clear_slot(name, slot);
             }
-            const bool catch_returns = block(syntax.blocks[1], false);
-            clear_scopes(name, scopes_.depth() - 1);
+            const bool catch_terminated = block(syntax.blocks[1], false);
+            if (!catch_terminated) {
+                clear_scopes(name, scopes_.depth() - 1);
+            }
             scopes_.close();
-            patch_here(end);
-            return try_returns && catch_returns;
+            if (end) {
+                patch_here(*end);
+            }
+            return try_terminated && catch_terminated;
         }
         case StatementKind::Throw:
             require_type("int", generate(expressions.front()), first);
@@ -191,17 +241,14 @@ void Generator::initialize_fields(const Class& type, bool is_static) {
 void Generator::constructor_body() {
     const auto& token = function_.name;
     std::vector<Expr> base_arguments;
-    bool explicit_base = false;
+    const Expr* explicit_base = nullptr;
     if (function_.syntax && !function_.syntax->blocks.empty()) {
         const auto& first = function_.syntax->blocks.front();
-        if (first.kind == StatementKind::Expression) {
-            const auto& call = first.expressions.front();
-            if (call.kind == ExprKind::Call && call.operands.front().kind == ExprKind::Name
-                && call.operands.front().token.text == "super") {
-                explicit_base = true;
-                base_arguments.assign(call.operands.begin() + 1, call.operands.end());
-            }
+        if (first.kind == StatementKind::Expression && is_super_call(first.expressions.front())) {
+            explicit_base = &first.expressions.front();
+            base_arguments.assign(explicit_base->operands.begin() + 1, explicit_base->operands.end());
         }
+        check_super(parser_, *function_.syntax, explicit_base);
     }
     if (const auto* base = base_of(modules_, *owner_)) {
         emit(token, Opcode::Load, 0);
@@ -215,11 +262,8 @@ void Generator::constructor_body() {
         emit_symbol(token, Opcode::Call, member_symbol(*owner_, "initialize_fields"));
         discard(token);
     }
-    if (function_.syntax) {
-        const auto& statements = function_.syntax->blocks;
-        for (std::size_t i = explicit_base ? 1 : 0; i < statements.size(); ++i) {
-            statement(statements[i]);
-        }
+    if (function_.syntax && block(*function_.syntax, false, explicit_base ? 1 : 0)) {
+        return;
     }
     emit(token, Opcode::Load, 0);
     emit(token, Opcode::Ret);
@@ -293,20 +337,12 @@ void Generator::write(std::ostream& output, const std::string& name) {
     } else if (function_.modifiers.is_abstract) {
         emit(function_.name, Opcode::Push, static_cast<Word>(FaultCode::InvalidType));
         emit(function_.name, Opcode::Throw);
-    } else {
-        const bool returns = block(*function_.syntax, false);
-        const auto type = function_.result;
-        if (type.empty() || type == "int") {
-            emit(function_.name, Opcode::Push, 0);
-            emit(function_.name, Opcode::Ret);
-        } else {
-            if (!returns) {
-                parser_.error(function_.name, "function returning a reference needs an explicit return or throw on every path");
-            }
-            // Keep branch targets valid even on unreachable paths.
-            emit(function_.name, Opcode::Push, static_cast<Word>(FaultCode::InvalidType));
-            emit(function_.name, Opcode::Throw);
+    } else if (!block(*function_.syntax, false)) {
+        if (!function_.result.empty() && function_.result != "int") {
+            parser_.error(function_.name, "function returning a reference needs an explicit return or throw on every path");
         }
+        emit(function_.name, Opcode::Push, 0);
+        emit(function_.name, Opcode::Ret);
     }
     write_code(output, name);
 }

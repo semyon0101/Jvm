@@ -408,3 +408,72 @@ TEST_CASE("Multiple generic parameters reject malformed and incompatible types",
     const auto entry = sources.write("entry.sl", source);
     CHECK_THROWS_WITH(svm::compile_source_file(entry), Catch::Matchers::ContainsSubstring(diagnostic));
 }
+
+TEST_CASE("Terminating statements leave no dead instructions or fallback epilogue", "[compiler][regression]") {
+    const Sources sources;
+    using enum svm::Opcode;
+    const auto check = [&](std::string_view source, const std::vector<svm::Opcode>& expected) {
+        CAPTURE(source);
+        const auto program = svm::compile_source_file(sources.write("entry.sl", source));
+        std::vector<svm::Opcode> actual;
+        for (const auto& instruction : program.functions().at(program.entry()).code) {
+            actual.push_back(instruction.opcode);
+        }
+        CHECK(actual == expected);
+    };
+    check("fn main() -> int { { let x = array(1); return len(x); print(88); } }",
+          {Push, Alloc, Store, Load, Hlen, Ret});
+    check("fn main() { throw 7; print(88); }", {Push, Throw});
+    check("fn main() { if (1) { return 1; } else { throw 2; } print(88); }",
+          {Push, Jz, Push, Ret, Push, Throw});
+    check("fn main() { try { throw 1; let dead = array(1); } catch (e) { return e; } print(88); }",
+          {Try, Push, Throw, Endtry, Store, Load, Ret});
+}
+
+TEST_CASE("Unreachable statements still receive semantic checks", "[compiler][regression]") {
+    const Sources sources;
+    const auto reject = [&](std::string_view source, const char* message) {
+        const auto entry = sources.write("entry.sl", source);
+        CHECK_THROWS_WITH(svm::compile_source_file(entry), Catch::Matchers::ContainsSubstring(message));
+    };
+    reject("fn main() { return 0; unknown(); }", "unknown function 'unknown'");
+    reject("fn main() { throw 1; let x: int = array(1); }", "expected int, got array");
+    reject("fn main() { if (1) { return; } else { throw 1; } break; }", "break outside a loop");
+    reject("class C {} fn f() -> C { if (1) { return new C(); } } fn main() {}",
+           "needs an explicit return or throw on every path");
+}
+
+TEST_CASE("Terminated branches preserve loop exits and exception handlers", "[compiler][regression]") {
+    const Sources sources;
+    const auto entry = sources.write("entry.sl", R"(class Item {
+    constructor() { return; print(88); }
+    fn value() -> int { return 42; }
+}
+fn choose(n: int) -> Item {
+    try {
+        while (n) {
+            if (n == 1) { return new Item(); break; }
+            if (n == 2) { break; } else { n = n - 1; continue; }
+        }
+        throw 7;
+    } catch (e) {
+        print(e);
+        return new Item();
+    }
+}
+fn main() { print(choose(1).value()); print(choose(3).value()); })");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "42\n7\n42\n");
+}
+
+TEST_CASE("Directories cannot be opened as entry or imported source modules", "[compiler][regression]") {
+    const Sources sources;
+    const auto entry = sources.write("entry.sl", "import foo; fn main() {}");
+    const auto directory = entry.parent_path() / "foo.sl";
+    REQUIRE(std::filesystem::create_directory(directory));
+    const auto diagnostic = directory.string() + ": cannot open source file";
+    CHECK_THROWS_WITH(svm::compile_source_file(directory), diagnostic);
+    CHECK_THROWS_WITH(svm::compile_source_file(entry), diagnostic);
+}

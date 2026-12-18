@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "module.hpp"
 #include "program.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -502,4 +503,17 @@ end
 )"), "14: class 'app.Child' has no compatible implementation of 'app.I.read'");
     CHECK_THROWS_WITH(load(source + "func main 0 0\nnew Base\nhalt\nend\n"),
                       "15: cannot instantiate an abstract class");
+}
+
+TEST_CASE("Empty functions report the physical module and end line", "[loader][regression]") {
+    std::istringstream input("svm 1\nmodule empty\n.source path/to/file.sl\nfunc f 0 0\nend\n");
+    const svm::ModuleSource sources[] = {{"empty.svm", input}};
+    CHECK_THROWS_WITH(svm::load_program(sources), "empty.svm:5: program has no instructions");
+}
+
+TEST_CASE("Structured linking reports the module location for empty functions", "[loader][regression]") {
+    std::istringstream input("svm 1\nmodule app\n.source file.sl\nfunc main 0 0\n.line 42\nhalt\nend\n");
+    auto module = svm::bytecode::read_module({"app.svm", input});
+    module.functions.front().body.code.clear();
+    CHECK_THROWS_WITH(svm::link_program({module}), "app.svm:4: program has no instructions");
 }

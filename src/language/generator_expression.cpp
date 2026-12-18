@@ -393,6 +393,9 @@ std::string Generator::call(const Expr& expr) {
     const auto& callee = expr.operands.front();
     if (callee.kind == ExprKind::Name) {
         const auto& name = callee.token.text;
+        if (name == "super") {
+            parser_.error(callee.token, "super(...) is only allowed in a constructor");
+        }
         if (const auto function = module_.functions.find(name); function != module_.functions.end()) {
             return call_function(expr, function->second, name);
         }

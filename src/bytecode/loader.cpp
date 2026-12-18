@@ -155,9 +155,9 @@ bool is_branch(Opcode opcode) {
     return opcode == Opcode::Jmp || opcode == Opcode::Jz || opcode == Opcode::Read;
 }
 
-void validate_body(Function& function, std::size_t end_line) {
+void validate_body(Function& function, std::string_view module_source, std::size_t end_line) {
     if (function.code.empty()) {
-        fail(function.source, end_line, "program has no instructions");
+        fail(module_source, end_line, "program has no instructions");
     }
     std::optional<std::size_t> scope;
     for (std::size_t pc = 0; pc < function.code.size(); ++pc) {
@@ -218,7 +218,7 @@ ParsedFunction read_function(Reader& reader, const Module& module, const std::st
             if (reader.tokens.size() != 1) {
                 reader.error("'end' expects no operand");
             }
-            validate_body(function.body, reader.line);
+            validate_body(function.body, module.source, reader.line);
             return function;
         }
         if (reader.tokens[0] == ".line") {

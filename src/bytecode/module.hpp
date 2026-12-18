@@ -68,7 +68,7 @@ struct LinkedProgram {
 
 bool qualified(std::string_view text);
 std::string qualified_name(const Module& module, const std::string& name);
-void validate_body(Function& function, std::size_t end_line);
+void validate_body(Function& function, std::string_view module_source, std::size_t end_line);
 Module read_module(const ModuleSource& source);
 LinkedProgram link(std::vector<Module> modules);
 
