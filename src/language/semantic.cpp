@@ -18,11 +18,9 @@ const Member* find_member(const Modules& modules, const Class& type,
 }
 
 void validate(Modules& modules) {
-    normalize_types(modules);
-    std::map<std::string, Class*> all;
-    for (auto& [module_name, module] : modules) {
-        Parser parser(module);
-        for (auto& [name, type] : module.classes) {
+    for (const auto& [module_name, module] : modules) {
+        const Parser parser(module);
+        for (const auto& [name, type] : module.classes) {
             if (is_template(type)) {
                 if (!type.base.empty() || !type.interfaces.empty() || type.is_interface || type.is_abstract
                     || type.is_sealed || std::ranges::any_of(type.fields, [](const auto& entry) {
@@ -32,6 +30,29 @@ void validate(Modules& modules) {
                     })) {
                     parser.error(type.name, "generic classes support instance members without inheritance");
                 }
+            }
+        }
+    }
+    normalize_types(modules);
+    std::map<std::string, const Function*> external_signatures;
+    for (const auto& [module_name, module] : modules) {
+        const Parser parser(module);
+        for (const auto& [target, function] : module.external_functions) {
+            if (modules.contains(target.substr(0, target.find('.')))) {
+                parser.error(function.name, "external declaration refers to a source module; use import");
+            }
+            const auto [existing, inserted] = external_signatures.emplace(target, &function);
+            if (!inserted && (signature(*existing->second) != signature(function)
+                              || existing->second->result != function.result)) {
+                parser.error(function.name, "conflicting external declaration for '" + target + "'");
+            }
+        }
+    }
+    std::map<std::string, Class*> all;
+    for (auto& [module_name, module] : modules) {
+        Parser parser(module);
+        for (auto& [name, type] : module.classes) {
+            if (is_template(type)) {
                 continue;
             }
             all.emplace(class_name(type), &type);

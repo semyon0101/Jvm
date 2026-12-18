@@ -1,0 +1,10 @@
+svm 1
+module native_math
+export twice
+
+func twice 1 1
+    load 0
+    push 2
+    mul
+    ret
+end

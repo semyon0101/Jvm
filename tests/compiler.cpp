@@ -245,3 +245,166 @@ TEST_CASE("Comments at EOF preserve their source position", "[compiler][regressi
     CHECK_THROWS_WITH(svm::compile_source_file(entry),
                       Catch::Matchers::ContainsSubstring("entry.sl:1:" + std::to_string(text.size() + 1)));
 }
+
+TEST_CASE("External SL functions link to independent SVM files and check their boundary types", "[compiler][extern]") {
+    const Sources sources;
+    const auto entry = sources.write("entry.sl", R"(extern fn native.twice(value: int) -> int;
+extern fn native.invalid() -> int;
+export fn identity(x: int) -> int { return x; }
+fn main() {
+    print(native.twice(21));
+    let dynamic: any = array(1);
+    try { native.twice(dynamic); } catch (code) { print(code); }
+    try { native.invalid(); } catch (code) { print(code); }
+})");
+    const auto native = sources.write("native.svm", R"(svm 1
+module native
+export twice
+export invalid
+import entry.identity 1
+func twice 1 1
+    load 0
+    push 2
+    mul
+    call entry.identity
+    ret
+end
+func invalid 0 0
+    push 1
+    alloc
+    ret
+end
+)");
+    const auto filename = native.string();
+    const char* paths[] = {filename.c_str()};
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output, nullptr, paths) == 0);
+    CHECK(output.str() == "42\n-4\n-4\n");
+    CHECK_THROWS_WITH(svm::compile_source_file(entry), Catch::Matchers::ContainsSubstring("unresolved import"));
+    const auto files = svm::compile_source_files(entry, entry.parent_path() / "compiled");
+    const auto compiled = files.front().string();
+    const char* standalone[] = {compiled.c_str(), filename.c_str()};
+    output.str("");
+    REQUIRE(svm::run(svm::load_program_files(standalone), input, output) == 0);
+    CHECK(output.str() == "42\n-4\n-4\n");
+}
+
+TEST_CASE("External declarations reject invalid signatures and allow standalone SL libraries", "[compiler][extern]") {
+    const Sources sources;
+    const auto library = sources.write("library.sl", "export fn twice(x: int) -> int { return x * 2; }");
+    const auto files = svm::compile_source_files(library, library.parent_path() / "compiled");
+    REQUIRE(files.size() == 1);
+    const auto compiled = files.front().string();
+    const char* paths[] = {compiled.c_str()};
+    std::string source;
+    std::string diagnostic;
+    SECTION("valid earlier compilation") {
+        const auto entry = sources.write("entry.sl", "extern fn library.twice(x: int) -> int; fn main(){print(library.twice(7));}");
+        std::istringstream input;
+        std::ostringstream output;
+        REQUIRE(svm::run_source_file(entry, input, output, nullptr, paths) == 0);
+        CHECK(output.str() == "14\n");
+        return;
+    }
+    SECTION("duplicate external symbol") {
+        source = "extern fn library.twice(x: int); extern fn library.twice(y: int); fn main(){}";
+        diagnostic = "duplicate external function";
+    }
+    SECTION("duplicate parameter") {
+        source = "extern fn library.twice(x: int, x: int); fn main(){}";
+        diagnostic = "duplicate parameter";
+    }
+    SECTION("wrong call arity") {
+        source = "extern fn library.twice(x: int); fn main(){library.twice();}";
+        diagnostic = "wrong number of arguments";
+    }
+    SECTION("wrong link arity") {
+        source = "extern fn library.twice(x: int, y: int); fn main(){library.twice(1,2);}";
+        diagnostic = "argument count mismatch";
+    }
+    SECTION("source import conflict") {
+        source = "import library; extern fn library.twice(x: int); fn main(){}";
+        diagnostic = "conflicts with a source declaration";
+    }
+    SECTION("inconsistent signatures in source graph") {
+        sources.write("other.sl", "extern fn library.twice(x: array); export fn f(){} ");
+        source = "import other; extern fn library.twice(x: int); fn main(){}";
+        diagnostic = "conflicting external declaration";
+    }
+    const auto entry = sources.write("entry.sl", source);
+    CHECK_THROWS_WITH(svm::compile_source_file(entry, paths), Catch::Matchers::ContainsSubstring(diagnostic));
+}
+
+TEST_CASE("Generic type argument tuples preserve order and nested types across modules", "[compiler][generics]") {
+    const Sources sources;
+    sources.write("library.sl", R"(export class Pair<A, B> {
+    field first: A;
+    field second: B;
+    constructor(a: A, b: B) { this.first = a; this.second = b; }
+    fn left() -> A { return this.first; }
+    fn right() -> B { return this.second; }
+})");
+    const auto entry = sources.write("entry.sl", R"(import library;
+class Item { fn value() -> int { return 7; } }
+class Other { fn value() -> int { return 9; } }
+class Factory<A,B> {
+    fn make(a:A, b:B) -> library.Pair<A,B> { return new library.Pair<A,B>(a,b); }
+}
+fn main() {
+    let p = new Factory<Item,Other>().make(new Item(), new Other());
+    print(p.left().value()); print(p.right().value());
+    print(p is library.Pair<Other,Item>);
+    print(p is library.Pair<Item,Other>);
+    let nested = new library.Pair<library.Pair<Item,Other>,int[]>(p,new int[2]);
+    print(nested.left().right().value()); print(len(nested.right()));
+})");
+    std::istringstream input;
+    std::ostringstream output;
+    REQUIRE(svm::run_source_file(entry, input, output) == 0);
+    CHECK(output.str() == "7\n9\n0\n1\n9\n2\n");
+}
+
+TEST_CASE("Multiple generic parameters reject malformed and incompatible types", "[compiler][generics]") {
+    const Sources sources;
+    std::string source;
+    std::string diagnostic;
+    SECTION("duplicate parameter") {
+        source = "class Pair<A,A> {} fn main(){}";
+        diagnostic = "duplicate type parameter";
+    }
+    SECTION("too few arguments") {
+        source = "class Pair<A,B> {} fn main(){new Pair<int>();}";
+        diagnostic = "wrong number of type arguments";
+    }
+    SECTION("too many arguments") {
+        source = "class Pair<A,B> {} fn main(){new Pair<int,int,int>();}";
+        diagnostic = "wrong number of type arguments";
+    }
+    SECTION("unknown second argument") {
+        source = "class Pair<A,B> {} fn main(){new Pair<int,Missing>();}";
+        diagnostic = "unknown or unexported type";
+    }
+    SECTION("invalid generic signature without instantiation") {
+        source = "class Pair<A,B> {} class Holder<T,U> { field missing:Pair<T>; } fn main(){}";
+        diagnostic = "wrong number of type arguments";
+    }
+    SECTION("overloads collide after substitution") {
+        source = "class Pair<A,B>{ fn f(x:A){} fn f(x:B){} } fn main(){new Pair<int,int>();}";
+        diagnostic = "duplicate signature";
+    }
+    SECTION("generic parameter cannot be specialized") {
+        source = "class Pair<A,B>{ field invalid:A<B>; } fn main(){new Pair<int,int>();}";
+        diagnostic = "type parameter does not accept type arguments";
+    }
+    SECTION("incorrect tuple assignment") {
+        source = "class Pair<A,B>{} class Item{} fn main(){let p:Pair<int,Item> = new Pair<Item,int>();}";
+        diagnostic = "expected entry.Pair<int, entry.Item>";
+    }
+    SECTION("recursive type growth") {
+        source = "class Pair<A,B>{ field next:Pair<A[],B>; } fn main(){new Pair<int,int>();}";
+        diagnostic = "nesting limit";
+    }
+    const auto entry = sources.write("entry.sl", source);
+    CHECK_THROWS_WITH(svm::compile_source_file(entry), Catch::Matchers::ContainsSubstring(diagnostic));
+}

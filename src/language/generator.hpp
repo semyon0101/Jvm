@@ -5,6 +5,8 @@
 #include "scope.hpp"
 #include "program.hpp"
 
+#include <algorithm>
+
 namespace svm::language::detail {
 
 struct Loop {
@@ -107,11 +109,13 @@ private:
         }
         const auto type = generate(receiver);
         const auto* declared = lookup_class(modules_, type);
-        auto argument = owner_ && owner_->type_argument ? *owner_->type_argument : "";
-        while (argument.ends_with("[]")) {
-            argument.resize(argument.size() - 2);
-        }
-        if (!declared || (declared->module != module_.name && !declared->exported && type != argument)) {
+        const bool type_argument = owner_ && std::ranges::any_of(owner_->type_arguments, [&](std::string_view argument) {
+            while (argument.ends_with("[]")) {
+                argument.remove_suffix(2);
+            }
+            return argument == type;
+        });
+        if (!declared || (declared->module != module_.name && !declared->exported && !type_argument)) {
             parser_.error(member, "member access needs a known, accessible class type");
         }
         return *declared;
@@ -140,7 +144,7 @@ private:
     std::string generate(const Expr& expr);
     std::string call(const Expr& expr);
     std::optional<std::string> builtin(const std::string& name, const Expr& expr);
-    std::string call_function(const Expr& expr, const Function& function, std::string target);
+    std::string call_function(const Expr& expr, const Function& function, std::string target, bool external = false);
     bool statement(const Statement& statement);
     void clear_slot(const Token& where, std::size_t index) {
         emit(where, Opcode::ClearLocal, static_cast<Word>(index));

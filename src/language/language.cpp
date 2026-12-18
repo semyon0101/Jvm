@@ -10,12 +10,19 @@
 namespace svm::language {
 namespace {
 
-Function function(Parser& parser, Token name, bool exported = false, MemberModifiers modifiers = {}) {
+Function function(Parser& parser, Token name, bool exported = false, MemberModifiers modifiers = {}, bool external = false) {
     Function result{std::move(name), {}, {}, std::nullopt, exported, modifiers};
     parser.expect("(");
+    std::set<std::string> parameter_names;
     if (!parser.match(")")) {
         do {
             auto parameter_name = parser.name();
+            if (!parameter_names.insert(parameter_name.text).second) {
+                parser.error(parameter_name, "duplicate parameter name");
+            }
+            if (result.parameters.size() >= 65'536) {
+                parser.error(parameter_name, "too many function parameters");
+            }
             auto type = parser.type();
             result.parameters.push_back({std::move(parameter_name), std::move(type)});
         } while (parser.match(","));
@@ -24,7 +31,7 @@ Function function(Parser& parser, Token name, bool exported = false, MemberModif
     if (parser.match("->")) {
         result.result = parser.type_name().text;
     }
-    if (modifiers.is_abstract) {
+    if (modifiers.is_abstract || external) {
         parser.expect(";");
         return result;
     }
@@ -77,12 +84,22 @@ Class class_body(Parser& parser, bool is_interface, bool is_abstract, bool is_fi
     Class result{};
     result.name = parser.name();
     if (parser.match("<")) {
-        result.type_parameter = parser.name();
+        std::set<std::string> names;
+        do {
+            auto parameter = parser.name();
+            if (parameter.text == "int" || parameter.text == "array" || parameter.text == "any"
+                || parameter.text.starts_with("_sl_")) {
+                parser.error(parameter, "reserved type name");
+            }
+            if (!names.insert(parameter.text).second) {
+                parser.error(parameter, "duplicate type parameter '" + parameter.text + "'");
+            }
+            if (result.type_parameters.size() >= Parser::nesting_limit) {
+                parser.error(parameter, "too many type parameters");
+            }
+            result.type_parameters.push_back(std::move(parameter));
+        } while (parser.match(","));
         parser.expect(">");
-        const auto& parameter = *result.type_parameter;
-        if (parameter.text == "int" || parameter.text == "array" || parameter.text == "any") {
-            parser.error(parameter, "reserved type name");
-        }
     }
     result.is_interface = is_interface;
     result.is_abstract = is_abstract || is_interface;
@@ -237,7 +254,10 @@ Parser::Nesting::Nesting(Parser& parser) : parser_(parser) {
 }
 
 bool Parser::is_generic_type(const std::string& name) const {
-    return name != type_parameter_ && generic_names_ && generic_names_->contains(name);
+    return generic_names_ && generic_names_->contains(name)
+        && (!owner_ || std::ranges::none_of(owner_->type_parameters, [&](const Token& parameter) {
+            return parameter.text == name;
+        }));
 }
 
 Token Parser::type_name(bool allow_comparison) {
@@ -255,7 +275,17 @@ Token Parser::type_name(bool allow_comparison) {
     // After 'as' or 'is', '<' starts a comparison unless the type takes an argument.
     if (peek().text == "<" && (!allow_comparison || is_generic_type(token.text))) {
         take();
-        token.text += "<" + type_name().text;
+        token.text += "<";
+        std::size_t arguments = 0;
+        do {
+            if (++arguments > nesting_limit) {
+                error(token, "too many type arguments");
+            }
+            if (arguments > 1) {
+                token.text += ',';
+            }
+            token.text += type_name().text;
+        } while (match(","));
         expect(">");
         token.text += ">";
     }
@@ -267,10 +297,6 @@ Token Parser::type_name(bool allow_comparison) {
         expect("[");
         expect("]");
         token.text += "[]";
-    }
-    const auto nesting_count = std::ranges::count(token.text, '[') + std::ranges::count(token.text, '<');
-    if (std::cmp_greater(nesting_count, nesting_limit)) {
-        error(token, "type nesting limit exceeded");
     }
     return token;
 }
@@ -290,7 +316,7 @@ Module read_module(const std::filesystem::path& path) {
         throw std::runtime_error(filename + ": cannot open source file");
     }
     const std::string source{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-    Module module{name, filename, lex(source, filename), {}, {}, {}, {}};
+    Module module{name, filename, lex(source, filename), {}, {}, {}, {}, {}};
     Parser parser(module);
     while (parser.peek().kind != TokenKind::End) {
         if (parser.match("import")) {
@@ -298,6 +324,21 @@ Module read_module(const std::filesystem::path& path) {
             parser.expect(";");
             if (!module.imports.emplace(imported.text, imported).second) {
                 parser.error(imported, "duplicate import '" + imported.text + "'");
+            }
+            continue;
+        }
+        if (parser.match("extern")) {
+            parser.expect("fn");
+            const auto imported = parser.name();
+            parser.expect(".");
+            auto name = parser.name();
+            const auto target = imported.text + "." + name.text;
+            auto declared = function(parser, name, false, {}, true);
+            if (imported.text == module.name || name.text.starts_with("_sl_")) {
+                parser.error(name, "invalid external function name");
+            }
+            if (!module.external_functions.emplace(target, std::move(declared)).second) {
+                parser.error(name, "duplicate external function '" + target + "'");
             }
             continue;
         }
@@ -344,6 +385,12 @@ Module read_module(const std::filesystem::path& path) {
         if (const auto type = module.classes.find(imported); type != module.classes.end()) {
             parser.error(type->second.name, "type '" + imported + "' conflicts with imported module at "
                          + std::to_string(token.line) + ":" + std::to_string(token.column));
+        }
+    }
+    for (const auto& [target, function] : module.external_functions) {
+        const auto imported = target.substr(0, target.find('.'));
+        if (module.imports.contains(imported) || module.classes.contains(imported)) {
+            parser.error(function.name, "external module '" + imported + "' conflicts with a source declaration");
         }
     }
     return module;

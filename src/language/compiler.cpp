@@ -42,7 +42,7 @@ private:
 };
 
 std::vector<std::filesystem::path> generate_files(const std::filesystem::path& entry,
-                                                  const std::filesystem::path& directory) {
+                                                  const std::filesystem::path& directory, bool require_main) {
     auto first = read_module(entry);
     const auto entry_name = first.name;
     Modules modules;
@@ -64,17 +64,19 @@ std::vector<std::filesystem::path> generate_files(const std::filesystem::path& e
     }
     parse_bodies(modules);
     validate(modules);
-    const auto& entry_module = modules.at(entry_name);
-    const auto entry_function = entry_module.functions.find("main");
-    if (entry_function == entry_module.functions.end()) {
-        Parser(entry_module).error(entry_module.tokens.front(), "entry module must define fn main()");
-    }
-    if (!entry_function->second.parameters.empty()) {
-        Parser(entry_module).error(entry_function->second.name, "main must take no arguments");
-    }
-    const auto& return_type = entry_function->second.result;
-    if (!return_type.empty() && return_type != "int") {
-        Parser(entry_module).error(entry_function->second.name, "main must return an integer exit code");
+    if (require_main) {
+        const auto& entry_module = modules.at(entry_name);
+        const auto entry_function = entry_module.functions.find("main");
+        if (entry_function == entry_module.functions.end()) {
+            Parser(entry_module).error(entry_module.tokens.front(), "entry module must define fn main()");
+        }
+        if (!entry_function->second.parameters.empty()) {
+            Parser(entry_module).error(entry_function->second.name, "main must take no arguments");
+        }
+        const auto& return_type = entry_function->second.result;
+        if (!return_type.empty() && return_type != "int") {
+            Parser(entry_module).error(entry_function->second.name, "main must return an integer exit code");
+        }
     }
 
     using ModuleState = std::tuple<std::size_t, std::size_t, std::size_t>;
@@ -124,7 +126,7 @@ std::vector<std::filesystem::path> generate_files(const std::filesystem::path& e
 std::vector<std::filesystem::path> compile_source_files(const std::filesystem::path& entry,
                                                        const std::filesystem::path& directory) {
     TemporaryDirectory staging;
-    const auto files = generate_files(entry, staging.path());
+    const auto files = generate_files(entry, staging.path(), false);
     std::filesystem::create_directories(directory);
     std::vector<std::filesystem::path> result;
     for (const auto& file : files) {
@@ -135,28 +137,30 @@ std::vector<std::filesystem::path> compile_source_files(const std::filesystem::p
     return result;
 }
 
-Program compile_source_file(const std::filesystem::path& entry) {
+Program compile_source_file(const std::filesystem::path& entry,
+                            std::span<const char* const> external_modules) {
     TemporaryDirectory staging;
-    const auto files = generate_files(entry, staging.path());
+    const auto files = generate_files(entry, staging.path(), true);
     std::vector<std::string> paths;
     paths.reserve(files.size());
     for (const auto& file : files) {
         paths.push_back(file.string());
     }
     std::vector<const char*> arguments;
-    arguments.reserve(paths.size());
+    arguments.reserve(paths.size() + external_modules.size());
     for (const auto& path : paths) {
         arguments.push_back(path.c_str());
     }
+    arguments.insert(arguments.end(), external_modules.begin(), external_modules.end());
     return load_program_files(arguments);
 }
 
 int run_source_file(const std::filesystem::path& entry, std::istream& input, std::ostream& output,
-                    HeapStatistics* heap_statistics) {
+                    HeapStatistics* heap_statistics, std::span<const char* const> external_modules) {
     if (heap_statistics) {
         *heap_statistics = {};
     }
-    return run(compile_source_file(entry), input, output, heap_statistics);
+    return run(compile_source_file(entry, external_modules), input, output, heap_statistics);
 }
 
 }  // namespace svm

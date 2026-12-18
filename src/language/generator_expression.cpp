@@ -371,16 +371,21 @@ std::optional<std::string> Generator::builtin(const std::string& name, const Exp
 }
 
 std::string Generator::call_function(const Expr& expr, const Function& function,
-                                     std::string target) {
+                                     std::string target, bool external) {
     if (function.parameters.size() != expr.operands.size() - 1) {
         parser_.error(expr.token, "wrong number of arguments for '" + function.name.text + "'");
     }
     for (std::size_t i = 0; i < function.parameters.size(); ++i) {
         const auto& param = function.parameters[i];
-        require_type(param.type,
-                     generate(expr.operands[i + 1]), expr.operands[i + 1].token);
+        require_type(param.type, generate(expr.operands[i + 1]), expr.operands[i + 1].token);
+        if (external) {
+            check_value(param.type, expr.operands[i + 1].token);
+        }
     }
     emit_symbol(expr.token, Opcode::Call, std::move(target));
+    if (external) {
+        check_value(function.result, expr.token);
+    }
     return function.result;
 }
 
@@ -402,6 +407,14 @@ std::string Generator::call(const Expr& expr) {
 
     const auto& receiver = callee.operands.front();
     const auto& name = callee.token.text;
+    if (receiver.kind == ExprKind::Name && !find_local(receiver.token.text)) {
+        const auto qualified = receiver.token.text + "." + name;
+        if (const auto external = module_.external_functions.find(qualified);
+            external != module_.external_functions.end()) {
+            imports_.try_emplace(qualified, external->second.parameters.size());
+            return call_function(expr, external->second, qualified, true);
+        }
+    }
     if (receiver.kind == ExprKind::Name && !find_local(receiver.token.text)
         && module_.imports.contains(receiver.token.text)) {
         const auto& imported = modules_.at(receiver.token.text);

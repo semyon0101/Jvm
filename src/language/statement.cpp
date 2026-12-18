@@ -94,12 +94,9 @@ void parse_bodies(Modules& modules) {
                 }
             }
         }
-        const auto parameter = [](const Class* owner) -> std::string_view {
-            return owner && owner->type_parameter ? std::string_view(owner->type_parameter->text) : std::string_view{};
-        };
         const auto parse_function = [&](Function& function, const Class* owner) {
             if (function.body) {
-                Parser parser(module, *function.body, generic_names, parameter(owner));
+                Parser parser(module, *function.body, generic_names, owner);
                 function.syntax = std::make_shared<Statement>(block(parser));
             }
         };
@@ -115,7 +112,7 @@ void parse_bodies(Modules& modules) {
             }
             for (auto& [key, field] : type.fields) {
                 if (field.initializer) {
-                    Parser parser(module, *field.initializer, generic_names, parameter(&type));
+                    Parser parser(module, *field.initializer, generic_names, &type);
                     field.syntax = std::make_shared<Expr>(expression(parser));
                     parser.expect(";");
                 }

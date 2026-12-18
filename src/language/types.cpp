@@ -22,7 +22,7 @@ const Class* lookup_class(const Modules& modules, std::string_view name) {
 }
 
 bool is_template(const Class& type) {
-    return type.type_parameter && !type.type_argument;
+    return !type.type_parameters.empty() && type.type_arguments.empty();
 }
 
 std::string class_name(const Class& type) {
@@ -37,30 +37,89 @@ const Class* visible_class(const Modules& modules, const Module& module, std::st
     return type;
 }
 
-void normalize_class(Modules& modules, const Module& module, Class& type);
+void normalize_class(Modules& modules, const Module& module, Class& type, std::size_t depth = 0);
+
+namespace {
+
+void append_display_type(const Modules& modules, const std::string& type, std::string& result) {
+    constexpr std::size_t limit = 4096;
+    if (result.size() >= limit) {
+        return;
+    }
+    if (type.ends_with("[]")) {
+        append_display_type(modules, type.substr(0, type.size() - 2), result);
+        result += "[]";
+    } else if (const auto* declared = lookup_class(modules, type); declared && !declared->type_arguments.empty()) {
+        result += declared->module + "." + declared->template_name + "<";
+        for (std::size_t i = 0; i < declared->type_arguments.size() && result.size() < limit; ++i) {
+            if (i != 0) {
+                result += ", ";
+            }
+            append_display_type(modules, declared->type_arguments[i], result);
+        }
+        result += ">";
+    } else {
+        result += type;
+    }
+}
+
+std::vector<std::string_view> split_type_arguments(std::string_view text) {
+    std::vector<std::string_view> arguments;
+    std::size_t start = 0;
+    std::size_t depth = 0;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '<') {
+            ++depth;
+        } else if (text[i] == '>') {
+            --depth;
+        } else if (text[i] == ',' && depth == 0) {
+            arguments.push_back(text.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    arguments.push_back(text.substr(start));
+    return arguments;
+}
+
+}  // namespace
 
 std::string display_type(const Modules& modules, const std::string& type) {
-    if (type.ends_with("[]")) {
-        return display_type(modules, type.substr(0, type.size() - 2)) + "[]";
+    std::string result;
+    append_display_type(modules, type, result);
+    if (result.size() >= 4096) {
+        result.resize(4096);
+        result += "...";
     }
-    if (const auto* declared = lookup_class(modules, type); declared && declared->type_argument) {
-        return declared->module + "." + declared->template_name + "<"
-             + display_type(modules, *declared->type_argument) + ">";
-    }
-    return type;
+    return result;
 }
 
 std::string value_type(Modules& modules, const Module& module, std::string_view type,
-                       const Token& where, const Parser& parser, const Class* owner) {
+                       const Token& where, const Parser& parser, const Class* owner, std::size_t depth) {
+    if (depth >= Parser::nesting_limit) {
+        parser.error(where, "type resolution nesting limit exceeded");
+    }
     if (type.ends_with("[]")) {
-        const auto element = value_type(modules, module, type.substr(0, type.size() - 2), where, parser, owner);
+        const auto element = value_type(modules, module, type.substr(0, type.size() - 2), where, parser, owner, depth + 1);
         if (std::ranges::count(element, '[') >= static_cast<std::ptrdiff_t>(Parser::nesting_limit)) {
             parser.error(where, "type nesting limit exceeded");
         }
         return element.empty() ? "array" : element + "[]";
     }
-    if (owner && owner->type_parameter && owner->type_argument && type == owner->type_parameter->text) {
-        return *owner->type_argument == "any" ? "" : *owner->type_argument;
+    const auto angle = type.find('<');
+    const auto name = type.substr(0, angle);
+    if (owner) {
+        for (std::size_t i = 0; i < owner->type_parameters.size(); ++i) {
+            if (name == owner->type_parameters[i].text) {
+                if (angle != std::string_view::npos) {
+                    parser.error(where, "type parameter does not accept type arguments");
+                }
+                if (is_template(*owner)) {
+                    return std::string(name);
+                }
+                const auto& argument = owner->type_arguments.at(i);
+                return argument == "any" ? "" : argument;
+            }
+        }
     }
     if (type.empty() || type == "any") {
         return {};
@@ -69,28 +128,37 @@ std::string value_type(Modules& modules, const Module& module, std::string_view 
         return std::string(type);
     }
 
-    const auto angle = type.find('<');
-    const auto name = type.substr(0, angle);
     const auto* declared = visible_class(modules, module, name);
     if (!declared) {
         parser.error(where, "unknown or unexported type '" + std::string(name) + "'");
     }
     if (angle == std::string_view::npos) {
         if (is_template(*declared)) {
-            parser.error(where, "generic class requires a type argument");
+            parser.error(where, "generic class requires a type argument list");
         }
         return class_name(*declared);
     }
     if (!is_template(*declared) || !type.ends_with('>')) {
-        parser.error(where, "type '" + std::string(name) + "' does not accept a type argument");
+        parser.error(where, "type '" + std::string(name) + "' does not accept type arguments");
     }
 
-    auto argument = value_type(modules, module, type.substr(angle + 1, type.size() - angle - 2), where, parser, owner);
-    if (argument.empty()) {
-        argument = "any";
+    const auto spellings = split_type_arguments(type.substr(angle + 1, type.size() - angle - 2));
+    if (spellings.size() != declared->type_parameters.size()) {
+        parser.error(where, "wrong number of type arguments for '" + std::string(name) + "': expected "
+                     + std::to_string(declared->type_parameters.size()) + ", got " + std::to_string(spellings.size()));
+    }
+    std::vector<std::string> arguments;
+    arguments.reserve(spellings.size());
+    for (const auto spelling : spellings) {
+        auto argument = value_type(modules, module, spelling, where, parser, owner, depth + 1);
+        arguments.push_back(argument.empty() ? "any" : std::move(argument));
+    }
+    // Validate declarations of an uninstantiated template without creating concrete classes.
+    if (owner && is_template(*owner)) {
+        return class_name(*declared);
     }
     auto& definition = modules.at(declared->module);
-    const auto key = std::pair{declared->name.text, argument};
+    const auto key = std::pair{declared->name.text, arguments};
     if (const auto existing = definition.specializations.find(key); existing != definition.specializations.end()) {
         return class_name(definition.classes.at(existing->second));
     }
@@ -101,10 +169,10 @@ std::string value_type(Modules& modules, const Module& module, std::string_view 
     auto instance = *declared;
     instance.template_name = instance.name.text;
     instance.name.text = symbol;
-    instance.type_argument = std::move(argument);
+    instance.type_arguments = std::move(arguments);
     auto& specialized = definition.classes.emplace(symbol, std::move(instance)).first->second;
     definition.specializations.emplace(key, symbol);
-    normalize_class(modules, definition, specialized);
+    normalize_class(modules, definition, specialized, depth + 1);
     return class_name(specialized);
 }
 
@@ -144,15 +212,15 @@ bool has_instance_initializers(const Class& type) {
     });
 }
 
-void normalize_function(Modules& modules, const Module& module, Function& function, const Class* owner) {
+void normalize_function(Modules& modules, const Module& module, Function& function, const Class* owner, std::size_t depth = 0) {
     const Parser parser(module);
-    function.result = value_type(modules, module, function.result, function.name, parser, owner);
+    function.result = value_type(modules, module, function.result, function.name, parser, owner, depth);
     for (auto& parameter : function.parameters) {
-        parameter.type = value_type(modules, module, parameter.type, parameter.name, parser, owner);
+        parameter.type = value_type(modules, module, parameter.type, parameter.name, parser, owner, depth);
     }
 }
 
-void normalize_class(Modules& modules, const Module& module, Class& type) {
+void normalize_class(Modules& modules, const Module& module, Class& type, std::size_t depth) {
     if (type.types_resolved || is_template(type)) {
         return;
     }
@@ -160,12 +228,12 @@ void normalize_class(Modules& modules, const Module& module, Class& type) {
     const Parser parser(module);
     for (auto& [field, info] : type.fields) {
         auto& declaration = info.declaration;
-        declaration.type = value_type(modules, module, declaration.type, declaration.name, parser, &type);
+        declaration.type = value_type(modules, module, declaration.type, declaration.name, parser, &type, depth);
     }
     const auto update_functions = [&](std::map<std::string, Function>& functions) {
         std::map<std::string, Function> normalized;
         for (auto& [old_key, function] : functions) {
-            normalize_function(modules, module, function, &type);
+            normalize_function(modules, module, function, &type, depth);
             if (!normalized.try_emplace(signature(function), std::move(function)).second) {
                 parser.error(function.name, "duplicate signature");
             }
@@ -177,8 +245,33 @@ void normalize_class(Modules& modules, const Module& module, Class& type) {
 }
 
 void normalize_types(Modules& modules) {
+    for (const auto& [name, module] : modules) {
+        const Parser parser(module);
+        for (const auto& [key, type] : module.classes) {
+            if (!is_template(type)) {
+                continue;
+            }
+            for (const auto& [field, info] : type.fields) {
+                const auto& declaration = info.declaration;
+                value_type(modules, module, declaration.type, declaration.name, parser, &type);
+            }
+            const auto validate_functions = [&](const auto& functions) {
+                for (const auto& [signature, function] : functions) {
+                    value_type(modules, module, function.result, function.name, parser, &type);
+                    for (const auto& parameter : function.parameters) {
+                        value_type(modules, module, parameter.type, parameter.name, parser, &type);
+                    }
+                }
+            };
+            validate_functions(type.methods);
+            validate_functions(type.constructors);
+        }
+    }
     for (auto& [name, module] : modules) {
         for (auto& [key, function] : module.functions) {
+            normalize_function(modules, module, function, nullptr);
+        }
+        for (auto& [key, function] : module.external_functions) {
             normalize_function(modules, module, function, nullptr);
         }
         for (auto& [key, type] : module.classes) {

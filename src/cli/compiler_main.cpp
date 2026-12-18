@@ -6,10 +6,10 @@
 #include <string_view>
 
 int main(int argc, char* argv[]) {
-    const bool run = argc == 3 && std::string_view(argv[1]) == "run";
+    const bool run = argc >= 3 && std::string_view(argv[1]) == "run";
     const bool compile = argc == 4 && std::string_view(argv[1]) == "compile";
     if (!run && !compile) {
-        std::cerr << "Usage: svmc run <program.sl>\n"
+        std::cerr << "Usage: svmc run <program.sl> [module.svm ...]\n"
                      "       svmc compile <program.sl> <output-directory>\n";
         return 2;
     }
@@ -23,7 +23,8 @@ int main(int argc, char* argv[]) {
             }
             return 0;
         }
-        return svm::run_source_file(argv[2], std::cin, std::cout);
+        return svm::run_source_file(argv[2], std::cin, std::cout, nullptr,
+                                    {argv + 3, static_cast<std::size_t>(argc - 3)});
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

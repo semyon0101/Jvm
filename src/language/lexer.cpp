@@ -86,7 +86,7 @@ std::vector<Token> lex(std::string_view source, const std::string& path) {
 
 bool is_keyword(std::string_view text) {
     constexpr std::string_view words[] = {
-        "fn", "class", "extends", "field", "import", "export", "let", "if", "else", "while", "break",
+        "fn", "extern", "class", "extends", "field", "import", "export", "let", "if", "else", "while", "break",
         "continue", "try", "catch", "throw", "return", "new", "this", "true", "false",
         "interface", "implements", "abstract", "final", "sealed", "permits", "constructor",
         "public", "private", "protected", "static", "super", "is", "instanceof", "as",

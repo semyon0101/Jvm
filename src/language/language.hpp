@@ -69,8 +69,8 @@ struct Class {
     bool is_final = false;
     bool is_sealed = false;
     bool exported = false;
-    std::optional<Token> type_parameter;
-    std::optional<std::string> type_argument;
+    std::vector<Token> type_parameters;
+    std::vector<std::string> type_arguments;
     std::string template_name;
     bool types_resolved = false;
     std::map<std::string, Function> requirements = {};
@@ -83,7 +83,8 @@ struct Module {
     std::map<std::string, Token> imports;
     std::map<std::string, Function> functions;
     std::map<std::string, Class> classes;
-    std::map<std::pair<std::string, std::string>, std::string> specializations;
+    std::map<std::pair<std::string, std::vector<std::string>>, std::string> specializations;
+    std::map<std::string, Function> external_functions;
 };
 
 using Modules = std::map<std::string, Module>;
@@ -95,8 +96,8 @@ class Parser {
 public:
     explicit Parser(const Module& module) : module_(module) {}
     Parser(const Module& module, std::size_t position, const std::set<std::string>& generic_names,
-           std::string_view type_parameter = {})
-        : module_(module), position_(position), generic_names_(&generic_names), type_parameter_(type_parameter) {}
+           const Class* owner = nullptr)
+        : module_(module), position_(position), generic_names_(&generic_names), owner_(owner) {}
 
     static constexpr std::size_t nesting_limit = 128;
     class Nesting {
@@ -125,7 +126,7 @@ private:
     const Module& module_;
     std::size_t position_ = 0;
     const std::set<std::string>* generic_names_ = nullptr;
-    std::string_view type_parameter_;
+    const Class* owner_ = nullptr;
     std::size_t depth_ = 0;
 };
 

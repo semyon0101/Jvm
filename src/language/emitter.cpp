@@ -13,8 +13,7 @@ std::set<const Class*> linked_types(const Modules& modules) {
             if (type.exported && !is_template(type)) {
                 types.insert(&type);
             }
-            if (type.type_argument) {
-                auto argument = *type.type_argument;
+            for (auto argument : type.type_arguments) {
                 while (argument.ends_with("[]")) {
                     argument.resize(argument.size() - 2);
                 }
