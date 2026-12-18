@@ -7,27 +7,35 @@ namespace svm::runtime {
 Heap::Heap(std::span<const Class> classes, std::span<const ArrayElement> elements)
     : classes_(classes), elements_(elements) {}
 
-void Heap::collect(std::span<const std::span<const Value>> roots, HeapStatistics* statistics) {
+void Heap::collect(std::span<const RootRange> roots, HeapStatistics* statistics) {
     std::vector<HeapBlock*> pending;
     pending.reserve(blocks_.size());
-    const auto mark = [&](std::span<const Value> values) {
-        for (const auto& value : values) {
-            if (const auto* reference = std::get_if<Reference>(&value)) {
-                const auto block = blocks_.find(reference->id);
-                if (block != blocks_.end() && !block->second.marked) {
-                    block->second.marked = true;
-                    pending.push_back(&block->second);
-                }
+    const auto mark = [&](const Value& value) {
+        if (const auto* reference = std::get_if<Reference>(&value)) {
+            const auto block = blocks_.find(reference->id);
+            if (block != blocks_.end() && !block->second.marked) {
+                block->second.marked = true;
+                pending.push_back(&block->second);
             }
         }
     };
-    for (const auto root : roots) {
-        mark(root);
+    for (const auto& root : roots) {
+        if (root.live_indices) {
+            for (const auto index : *root.live_indices) {
+                mark(root.values[index]);
+            }
+        } else {
+            for (const auto& value : root.values) {
+                mark(value);
+            }
+        }
     }
     while (!pending.empty()) {
         const auto* block = pending.back();
         pending.pop_back();
-        mark(block->cells);
+        for (const auto& value : block->cells) {
+            mark(value);
+        }
     }
 
     const auto before = blocks_.size();

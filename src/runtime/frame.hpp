@@ -2,6 +2,8 @@
 
 #include "value.hpp"
 
+#include <algorithm>
+
 namespace svm::runtime {
 
 struct Site {
@@ -27,6 +29,21 @@ struct Frame {
     std::vector<Handler> handlers;
 
     explicit Frame(const Function& body) : function(&body), locals(body.local_count) {}
+
+    std::optional<std::span<const std::uint16_t>> live_locals() const {
+        if (pc == 0) {
+            return std::nullopt;
+        }
+        // The active frame is executing pc - 1. Suspended frames are waiting
+        // at their call/invoke at pc - 1, including its exceptional continuation.
+        const auto current = pc - 1;
+        const auto& maps = function->local_roots;
+        const auto found = std::ranges::lower_bound(maps, current, {}, &LocalRootMap::instruction);
+        if (found == maps.end() || found->instruction != current) {
+            return std::nullopt;
+        }
+        return std::span<const std::uint16_t>(found->locals);
+    }
 
     Value pop(const Site& site) {
         if (operands.empty()) {

@@ -119,13 +119,13 @@ int run(const Program& program, std::istream& input, std::ostream& output,
         if (!force && !heap.collection_due()) {
             return;
         }
-        std::vector<std::span<const Value>> roots;
-        roots.emplace_back(globals);
+        std::vector<RootRange> roots;
+        roots.push_back({globals});
         for (const auto& frame : frames) {
-            roots.emplace_back(frame.locals);
-            roots.emplace_back(frame.operands);
+            roots.push_back({frame.locals, frame.live_locals()});
+            roots.push_back({frame.operands});
             for (const auto& handler : frame.handlers) {
-                roots.emplace_back(handler.operands);
+                roots.push_back({handler.operands});
             }
         }
         heap.collect(roots, heap_statistics);

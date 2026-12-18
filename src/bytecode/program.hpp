@@ -33,6 +33,11 @@ struct Instruction {
     std::optional<std::size_t> scope = std::nullopt;
 };
 
+struct LocalRootMap {
+    std::size_t instruction;
+    std::vector<std::uint16_t> locals;
+};
+
 struct Function {
     std::string name;
     std::string source;
@@ -40,6 +45,8 @@ struct Function {
     std::size_t arity;
     std::size_t local_count;
     std::vector<Instruction> code;
+    // Maps are sorted by instruction index. A missing map means all locals are roots.
+    std::vector<LocalRootMap> local_roots = {};
 };
 
 struct Field {

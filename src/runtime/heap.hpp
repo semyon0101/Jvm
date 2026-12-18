@@ -13,11 +13,16 @@ struct HeapBlock {
     bool marked = false;
 };
 
+struct RootRange {
+    std::span<const Value> values;
+    std::optional<std::span<const std::uint16_t>> live_indices = std::nullopt;
+};
+
 class Heap {
 public:
     Heap(std::span<const Class> classes, std::span<const ArrayElement> elements);
     bool collection_due() const { return allocation_budget_ == 0; }
-    void collect(std::span<const std::span<const Value>> roots, HeapStatistics* statistics);
+    void collect(std::span<const RootRange> roots, HeapStatistics* statistics);
     Reference allocate(Word length, std::optional<std::size_t> element_type = std::nullopt);
     Reference allocate_object(std::size_t class_id, std::size_t field_count);
     void release(Value value);

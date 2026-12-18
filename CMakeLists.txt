@@ -5,6 +5,7 @@ add_library(svm_core STATIC
     src/cli/cli.cpp
     src/bytecode/loader.cpp
     src/bytecode/linker.cpp
+    src/bytecode/liveness.cpp
     src/runtime/heap.cpp
     src/runtime/vm.cpp
 )
@@ -39,6 +40,7 @@ if(BUILD_TESTING)
     add_executable(svm_tests
         tests/core.cpp
         tests/runtime.cpp
+        tests/liveness.cpp
         tests/runtime_objects.cpp
         tests/compiler.cpp
         tests/compiler_oop.cpp

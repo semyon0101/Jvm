@@ -1,4 +1,5 @@
 #include "module.hpp"
+#include "liveness.hpp"
 
 #include <algorithm>
 #include <map>
@@ -211,6 +212,9 @@ LinkedProgram link(std::vector<Module> modules) {
         }
         FunctionIndex locals;
         for (auto& function : module.functions) {
+            // Recompute protected regions even when modules are supplied through
+            // the structured linking API. Root analysis depends on this information.
+            validate_body(function.body, function.body.line);
             const auto& qualified_name = function.body.name;
             const auto name = qualified_name.substr(module.name.size() + 1);
             if (!locals.emplace(name, functions.size()).second) {
@@ -369,6 +373,7 @@ LinkedProgram link(std::vector<Module> modules) {
         }
     }
 
+    analyze_local_liveness(functions);
     return {std::move(functions), std::move(classes), std::move(field_refs), std::move(method_refs), std::move(array_elements),
             entry->second, globals.size()};
 }
