@@ -3,7 +3,7 @@
 #include "semantic.hpp"
 #include "statement.hpp"
 #include "scope.hpp"
-#include "module.hpp"
+#include "program.hpp"
 
 namespace svm::language::detail {
 
@@ -16,7 +16,7 @@ struct Loop {
 class Generator {
 public:
     Generator(const Module& module, Modules& modules, const Function& function,
-              const Class* owner, std::map<std::string, bytecode::Declaration>& imports)
+              const Class* owner, std::map<std::string, std::size_t>& imports)
         : module_(module), modules_(modules), function_(function), owner_(owner),
           parser_(module), imports_(imports), scopes_(parser_) {
         if (owner && !function.modifiers.is_static) {
@@ -29,9 +29,9 @@ public:
         arity_ = scopes_.local_count();
     }
 
-    void write(bytecode::Module& output, const std::string& name);
-    void write_initializer(bytecode::Module& output, const Class& type);
-    void write_field_initializer(bytecode::Module& output, const Class& type);
+    void write(std::ostream& output, const std::string& name);
+    void write_initializer(std::ostream& output, const Class& type);
+    void write_field_initializer(std::ostream& output, const Class& type);
 
 private:
     std::size_t emit(const Token& token, Opcode opcode, Word operand = 0) {
@@ -41,7 +41,7 @@ private:
 
     void emit_symbol(const Token& token, Opcode opcode, std::string symbol) {
         const auto index = emit(token, opcode);
-        references_.push_back({index, std::move(symbol)});
+        references_.emplace(index, std::move(symbol));
     }
 
     void patch(std::size_t instruction, std::size_t target) {
@@ -135,7 +135,7 @@ private:
     void initialize_fields(const Class& type, bool is_static);
     void touch_static(const Class& type, const Token& where);
     void discard(const Token& where);
-    void write_code(bytecode::Module& output, const std::string& name);
+    void write_code(std::ostream& output, const std::string& name);
     std::string field(const Expr& target, Opcode operation, const Expr* value = nullptr);
     std::string generate(const Expr& expr);
     std::string call(const Expr& expr);
@@ -159,9 +159,9 @@ private:
     const Function& function_;
     const Class* owner_;
     Parser parser_;
-    std::map<std::string, bytecode::Declaration>& imports_;
+    std::map<std::string, std::size_t>& imports_;
     std::vector<Instruction> code_;
-    std::vector<bytecode::SymbolReference> references_;
+    std::map<std::size_t, std::string> references_;
     Scopes scopes_;
     std::vector<Loop> loops_;
     std::size_t arity_ = 0;

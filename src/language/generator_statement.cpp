@@ -1,7 +1,9 @@
 #include "generator.hpp"
+#include "format.hpp"
 #include "fault.hpp"
 
 #include <algorithm>
+#include <ostream>
 
 namespace svm::language::detail {
 
@@ -223,14 +225,14 @@ void Generator::constructor_body() {
     emit(token, Opcode::Ret);
 }
 
-void Generator::write_field_initializer(bytecode::Module& output, const Class& type) {
+void Generator::write_field_initializer(std::ostream& output, const Class& type) {
     initialize_fields(type, false);
     emit(type.name, Opcode::Push, 0);
     emit(type.name, Opcode::Ret);
     write_code(output, member_symbol(type, "initialize_fields"));
 }
 
-void Generator::write_initializer(bytecode::Module& output, const Class& type) {
+void Generator::write_initializer(std::ostream& output, const Class& type) {
     const auto& token = type.name;
     const auto state = member_symbol(type, "init_state");
     const auto error = member_symbol(type, "init_error");
@@ -282,7 +284,7 @@ void Generator::check_parameters() {
     }
 }
 
-void Generator::write(bytecode::Module& output, const std::string& name) {
+void Generator::write(std::ostream& output, const std::string& name) {
     if (!function_.modifiers.is_abstract) {
         check_parameters();
     }
@@ -309,11 +311,38 @@ void Generator::write(bytecode::Module& output, const std::string& name) {
     write_code(output, name);
 }
 
-void Generator::write_code(bytecode::Module& output, const std::string& name) {
-    svm::Function body{module_.name + "." + name, module_.path, function_.name.line,
-                       arity_, scopes_.local_count(), std::move(code_)};
-    bytecode::validate_body(body, function_.name.line);
-    output.functions.push_back({std::move(body), std::move(references_)});
+void Generator::write_code(std::ostream& output, const std::string& name) {
+    output << "func " << name << ' ' << arity_ << ' ' << scopes_.local_count() << '\n';
+    std::size_t source_line = 0;
+    for (std::size_t i = 0; i < code_.size(); ++i) {
+        const auto& instruction = code_[i];
+        const auto spec = std::ranges::find(bytecode::instructions, instruction.opcode,
+                                            &bytecode::InstructionSpec::opcode);
+        if (spec == std::end(bytecode::instructions)) {
+            throw std::logic_error("cannot emit unknown opcode");
+        }
+        if (instruction.line != source_line) {
+            output << "    .line " << instruction.line << '\n';
+            source_line = instruction.line;
+        }
+        output << "    " << spec->name;
+        switch (spec->operand) {
+        case bytecode::Operand::None:
+            break;
+        case bytecode::Operand::Value:
+        case bytecode::Operand::Local:
+        case bytecode::Operand::Target:
+            output << ' ' << instruction.operand;
+            break;
+        case bytecode::Operand::Symbol:
+        case bytecode::Operand::MemberName:
+        case bytecode::Operand::ArrayElement:
+            output << ' ' << references_.at(i);
+            break;
+        }
+        output << '\n';
+    }
+    output << "end\n\n";
 }
 
 }  // namespace svm::language::detail

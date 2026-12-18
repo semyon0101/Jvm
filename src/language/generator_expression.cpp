@@ -51,7 +51,7 @@ const Class* Generator::static_owner(const Expr& receiver) const {
 void Generator::call_member(const Class& declaring, const std::string& symbol, std::size_t arity, const Token& where) {
     if (declaring.module != module_.name) {
         const auto name = declaring.module + "." + symbol;
-        imports_.try_emplace(name, bytecode::Declaration{name, where.line, arity});
+        imports_.try_emplace(name, arity);
         emit_symbol(where, Opcode::Call, name);
     } else {
         emit_symbol(where, Opcode::Call, symbol);
@@ -410,7 +410,7 @@ std::string Generator::call(const Expr& expr) {
             parser_.error(callee.token, "module '" + imported.name + "' does not export '" + name + "'");
         }
         const auto qualified = imported.name + "." + name;
-        imports_.try_emplace(qualified, bytecode::Declaration{qualified, callee.token.line, function->second.parameters.size()});
+        imports_.try_emplace(qualified, function->second.parameters.size());
         return call_function(expr, function->second, qualified);
     }
     const auto* static_type = static_owner(receiver);

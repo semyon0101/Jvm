@@ -8,26 +8,26 @@ class Counter {
     }
 }
 
-class Calibrated extends Counter {
+class DoubledCounter extends Counter {
     fn add(value: int) -> int {
         this.total = this.total + stats.scale(value);
         return this.total;
     }
 }
 
-fn update(sensor: Counter, value: int) -> int {
-    return sensor.add(stats.checked(value));
+fn update(counter: Counter, value: int) -> int {
+    return counter.add(stats.checked(value));
 }
 
 fn main() -> int {
     let first = new Counter();
-    let second: Counter = new Calibrated();
+    let second: Counter = new DoubledCounter();
     let window = array(2);
-    let sample = 0;
-    while (read(sample)) {
+    let value = 0;
+    while (read(value)) {
         try {
-            window[0] = update(first, sample);
-            window[1] = update(second, sample);
+            window[0] = update(first, value);
+            window[1] = update(second, value);
         } catch (code) {
             print(code);
         }

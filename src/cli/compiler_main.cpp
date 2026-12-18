@@ -6,14 +6,23 @@
 #include <string_view>
 
 int main(int argc, char* argv[]) {
-    if (argc != 3 || std::string_view(argv[1]) != "run") {
-        std::cerr << "Usage: svmc run <program.sl>\n";
+    const bool run = argc == 3 && std::string_view(argv[1]) == "run";
+    const bool compile = argc == 4 && std::string_view(argv[1]) == "compile";
+    if (!run && !compile) {
+        std::cerr << "Usage: svmc run <program.sl>\n"
+                     "       svmc compile <program.sl> <output-directory>\n";
         return 2;
     }
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     try {
+        if (compile) {
+            for (const auto& file : svm::compile_source_files(argv[2], argv[3])) {
+                std::cout << file.string() << '\n';
+            }
+            return 0;
+        }
         return svm::run_source_file(argv[2], std::cin, std::cout);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -224,9 +224,12 @@ TEST_CASE("Deep expressions produce a compiler diagnostic", "[compiler][regressi
 TEST_CASE("Compiler output can be linked and executed independently", "[compiler][regression]") {
     const Sources sources;
     const auto entry = sources.write("entry.sl", "fn main() { print(42); }");
-    auto modules = svm::compile_source_modules(entry);
-    REQUIRE(modules.size() == 1);
-    const auto program = svm::link_program(std::move(modules));
+    const auto files = svm::compile_source_files(entry, entry.parent_path() / "compiled");
+    REQUIRE(files.size() == 1);
+    REQUIRE(files.front().filename() == "entry.svm");
+    const auto path = files.front().string();
+    const char* paths[] = {path.c_str()};
+    const auto program = svm::load_program_files(paths);
     for (int i = 0; i < 2; ++i) {
         std::istringstream input;
         std::ostringstream output;

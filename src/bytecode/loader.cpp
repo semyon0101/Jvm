@@ -1,4 +1,5 @@
 #include "module.hpp"
+#include "format.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,40 +10,6 @@
 #include <sstream>
 
 namespace svm::bytecode {
-
-enum class Operand { None, Value, Local, Target, Symbol, MemberName, ArrayElement };
-
-struct InstructionSpec {
-    std::string_view name;
-    Opcode opcode;
-    Operand operand = Operand::None;
-};
-
-constexpr InstructionSpec instructions[] = {
-    {"push", Opcode::Push, Operand::Value},
-    {"load", Opcode::Load, Operand::Local}, {"store", Opcode::Store, Operand::Local},
-    {"clearlocal", Opcode::ClearLocal, Operand::Local}, {"drop", Opcode::Drop},
-    {"add", Opcode::Add}, {"sub", Opcode::Sub}, {"mul", Opcode::Mul},
-    {"div", Opcode::Div}, {"mod", Opcode::Mod},
-    {"eq", Opcode::Eq}, {"ne", Opcode::Ne}, {"lt", Opcode::Lt},
-    {"le", Opcode::Le}, {"gt", Opcode::Gt}, {"ge", Opcode::Ge},
-    {"jmp", Opcode::Jmp, Operand::Target}, {"jz", Opcode::Jz, Operand::Target},
-    {"read", Opcode::Read, Operand::Target}, {"write", Opcode::Write}, {"halt", Opcode::Halt},
-    {"call", Opcode::Call, Operand::Symbol}, {"ret", Opcode::Ret},
-    {"invoke", Opcode::Invoke, Operand::MemberName},
-    {"getfield", Opcode::GetField, Operand::MemberName},
-    {"putfield", Opcode::PutField, Operand::MemberName},
-    {"new", Opcode::New, Operand::Symbol},
-    {"is", Opcode::Is, Operand::Symbol}, {"cast", Opcode::Cast, Operand::Symbol},
-    {"checkint", Opcode::CheckInt}, {"checkarray", Opcode::CheckArray},
-    {"allocarray", Opcode::AllocTypedArray, Operand::ArrayElement},
-    {"checktypedarray", Opcode::CheckTypedArray, Operand::ArrayElement},
-    {"isarray", Opcode::IsArray}, {"istypedarray", Opcode::IsTypedArray, Operand::ArrayElement},
-    {"gload", Opcode::Gload, Operand::Symbol}, {"gstore", Opcode::Gstore, Operand::Symbol},
-    {"alloc", Opcode::Alloc}, {"free", Opcode::Free}, {"hlen", Opcode::Hlen},
-    {"hload", Opcode::Hload}, {"hstore", Opcode::Hstore},
-    {"try", Opcode::Try, Operand::Target}, {"endtry", Opcode::Endtry}, {"throw", Opcode::Throw},
-};
 
 struct Reader {
     const ModuleSource& source;
@@ -233,7 +200,7 @@ void validate_body(Function& function, std::size_t end_line) {
     }
 }
 
-ParsedFunction read_function(Reader& reader, const Module& module) {
+ParsedFunction read_function(Reader& reader, const Module& module, const std::string& debug_source) {
     if (reader.tokens.size() != 4 || !identifier(reader.tokens[1])) {
         reader.error("expected 'func NAME ARGS LOCALS'");
     }
@@ -243,7 +210,7 @@ ParsedFunction read_function(Reader& reader, const Module& module) {
         reader.error("local count cannot be smaller than argument count");
     }
     ParsedFunction function{
-        {module.name + "." + reader.tokens[1], module.source, reader.line, arity, local_count, {}}, {}
+        {module.name + "." + reader.tokens[1], debug_source, reader.line, arity, local_count, {}}, {}
     };
     std::optional<std::size_t> source_line;
     while (reader.next()) {
@@ -357,10 +324,22 @@ Module read_module(const ModuleSource& source) {
     }
     Module module{std::string(source.path), reader.tokens[1], reader.line, {}, {}, {}, {}, {}, {}, {}};
     std::set<std::string> class_names;
+    std::string debug_source = module.source;
+    bool has_source = false;
     while (reader.next()) {
         const auto& directive = reader.tokens[0];
-        if (directive == "func") {
-            module.functions.push_back(read_function(reader, module));
+        if (directive == ".source") {
+            if (has_source || !module.functions.empty() || reader.tokens.size() != 2) {
+                reader.error("expected one .source PATH before function declarations");
+            }
+            const auto decoded = decode_source_path(reader.tokens[1]);
+            if (!decoded || decoded->empty()) {
+                reader.error("invalid source path");
+            }
+            debug_source = *decoded;
+            has_source = true;
+        } else if (directive == "func") {
+            module.functions.push_back(read_function(reader, module, debug_source));
         } else if (directive == "class" || directive == "interface") {
             const auto line = reader.line;
             auto type = read_class(reader, module);

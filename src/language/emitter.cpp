@@ -1,5 +1,8 @@
 #include "emitter.hpp"
 #include "generator.hpp"
+#include "format.hpp"
+
+#include <ostream>
 
 namespace svm::language {
 
@@ -35,13 +38,14 @@ std::set<const Class*> exported_implementations(const Modules& modules,
     return visible;
 }
 
-bytecode::Module emit_module(const Module& module, Modules& modules, const std::set<const Class*>& visible,
-                             const std::set<const Class*>& linked) {
-    bytecode::Module output{module.path, module.name, 1, {}, {}, {}, {}, {}, {}, {}};
-    std::map<std::string, bytecode::Declaration> imports;
+void emit_module(std::ostream& output, const Module& module, Modules& modules,
+                 const std::set<const Class*>& visible, const std::set<const Class*>& linked) {
+    output << "svm 1\nmodule " << module.name << "\n.source "
+           << bytecode::encode_source_path(module.path) << "\n\n";
+    std::map<std::string, std::size_t> imports;
     for (const auto& [name, function] : module.functions) {
         if (function.exported) {
-            output.exports.push_back({name, function.name.line});
+            output << "export " << name << '\n';
         }
         detail::Generator(module, modules, function, nullptr, imports).write(output, name);
     }
@@ -50,53 +54,66 @@ bytecode::Module emit_module(const Module& module, Modules& modules, const std::
             continue;
         }
         const bool export_members = visible.contains(&type);
-        const auto line = type.name.line;
         if (linked.contains(&type)) {
-            output.exported_types.push_back({name, line});
+            output << "exporttype " << name << '\n';
         }
-        bytecode::ParsedClass declaration{class_name(type), std::nullopt, line, {}, {},
-                                           type.is_interface, type.is_abstract, {}};
+        output << (type.is_interface ? "interface " : "class ") << name;
         if (!type.base.empty()) {
-            declaration.base = qualified_name(module, type.base);
+            output << " extends " << qualified_name(module, type.base);
+        }
+        output << '\n';
+        if (type.is_abstract && !type.is_interface) {
+            output << "    abstract\n";
         }
         for (const auto& interface : type.interfaces) {
-            declaration.interfaces.push_back({qualified_name(module, interface.text), interface.line});
+            output << "    implements " << qualified_name(module, interface.text) << '\n';
         }
         for (const auto& [field_name, field] : type.fields) {
-            const auto field_line = field.declaration.name.line;
+            if (!field.modifiers.is_static) {
+                output << "    field " << field_name << '\n';
+            }
+        }
+        for (const auto& [key, function] : type.methods) {
+            if (!function.modifiers.is_static && function.modifiers.access != Access::Private) {
+                output << "    method m_" << key << ' ' << member_symbol(type, "method", key);
+                if (function.modifiers.is_abstract) {
+                    output << " abstract";
+                }
+                output << '\n';
+            }
+        }
+        for (const auto& [key, requirement] : type.requirements) {
+            output << "    method m_" << key << ' ' << member_symbol(type, "requirement", key)
+                   << " abstract\n";
+        }
+        output << "end\n\n";
+        for (const auto& [field_name, field] : type.fields) {
             if (field.modifiers.is_static) {
                 const auto symbol = member_symbol(type, "field", field_name);
-                output.globals.push_back({symbol, field_line});
+                output << "global " << symbol << '\n';
                 if (export_members && field.modifiers.access != Access::Private) {
-                    output.exported_globals.push_back({symbol, field_line});
+                    output << "exportglobal " << symbol << '\n';
                 }
-            } else {
-                declaration.fields.push_back({{field_name}, field_line});
             }
         }
         for (const auto& [key, function] : type.methods) {
             const auto symbol = member_symbol(type, "method", key);
             if (export_members && function.modifiers.access != Access::Private) {
-                output.exports.push_back({symbol, function.name.line});
-            }
-            if (!function.modifiers.is_static && function.modifiers.access != Access::Private) {
-                declaration.methods.push_back({"m_" + key, symbol, function.name.line, function.modifiers.is_abstract});
+                output << "export " << symbol << '\n';
             }
             detail::Generator(module, modules, function, &type, imports).write(output, symbol);
         }
         for (const auto& [key, requirement] : type.requirements) {
             const auto symbol = member_symbol(type, "requirement", key);
-            declaration.methods.push_back({"m_" + key, symbol, line, true});
             detail::Generator(module, modules, requirement, &type, imports).write(output, symbol);
         }
-        output.classes.push_back(std::move(declaration));
         if (type.is_interface) {
             continue;
         }
-        output.globals.push_back({member_symbol(type, "init_state"), line});
-        output.globals.push_back({member_symbol(type, "init_error"), line});
+        output << "global " << member_symbol(type, "init_state") << '\n';
+        output << "global " << member_symbol(type, "init_error") << '\n';
         if (export_members) {
-            output.exports.push_back({member_symbol(type, "initialize"), line});
+            output << "export " << member_symbol(type, "initialize") << '\n';
         }
         const Function initializer{type.name, {}, {}, std::nullopt, false, {Access::Private, true, false, false}};
         detail::Generator(module, modules, initializer, &type, imports).write_initializer(output, type);
@@ -108,22 +125,21 @@ bytecode::Module emit_module(const Module& module, Modules& modules, const std::
             const auto fallback = implicit_constructor(type);
             const auto symbol = member_symbol(type, "ctor", signature(fallback));
             if (linked.contains(&type)) {
-                output.exports.push_back({symbol, line});
+                output << "export " << symbol << '\n';
             }
             detail::Generator(module, modules, fallback, &type, imports).write(output, symbol);
         }
         for (const auto& [key, function] : type.constructors) {
             const auto symbol = member_symbol(type, "ctor", key);
             if (linked.contains(&type) && function.modifiers.access != Access::Private) {
-                output.exports.push_back({symbol, function.name.line});
+                output << "export " << symbol << '\n';
             }
             detail::Generator(module, modules, function, &type, imports).write(output, symbol);
         }
     }
-    for (auto& [name, declaration] : imports) {
-        output.imports.push_back(std::move(declaration));
+    for (const auto& [name, arity] : imports) {
+        output << "import " << name << ' ' << arity << '\n';
     }
-    return output;
 }
 
 }  // namespace svm::language
