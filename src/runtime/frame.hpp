@@ -30,9 +30,9 @@ struct Frame {
 
     explicit Frame(const Function& body) : function(&body), locals(body.local_count) {}
 
-    std::optional<std::span<const std::uint16_t>> live_locals() const {
-        if (pc == 0) {
-            return std::nullopt;
+    std::span<const std::uint16_t> live_locals() const {
+        if (locals.empty()) {
+            return {};
         }
         // The active frame is executing pc - 1. Suspended frames are waiting
         // at their call/invoke at pc - 1, including its exceptional continuation.
@@ -40,9 +40,9 @@ struct Frame {
         const auto& maps = function->local_roots;
         const auto found = std::ranges::lower_bound(maps, current, {}, &LocalRootMap::instruction);
         if (found == maps.end() || found->instruction != current) {
-            return std::nullopt;
+            throw std::logic_error("missing local root map for '" + function->name + "'");
         }
-        return std::span<const std::uint16_t>(found->locals);
+        return found->locals;
     }
 
     Value pop(const Site& site) {

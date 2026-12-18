@@ -487,14 +487,15 @@ end
     CHECK(svm::run(svm::load_program(program), input, output) == 6);
 }
 
-TEST_CASE("ClearLocal releases a root and Drop removes the operand", "[runtime][regression]") {
+TEST_CASE("Overwriting a local releases its former root and Drop removes the operand", "[runtime][regression]") {
     std::istringstream program(R"(svm 1
 module app
 func main 0 1
 push 32768
 alloc
 store 0
-clearlocal 0
+push 0
+store 0
 push 1
 alloc
 drop

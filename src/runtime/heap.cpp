@@ -1,4 +1,5 @@
 #include "heap.hpp"
+#include "frame.hpp"
 
 #include <algorithm>
 
@@ -7,7 +8,7 @@ namespace svm::runtime {
 Heap::Heap(std::span<const Class> classes, std::span<const ArrayElement> elements)
     : classes_(classes), elements_(elements) {}
 
-void Heap::collect(std::span<const RootRange> roots, HeapStatistics* statistics) {
+void Heap::collect(std::span<const Value> globals, std::span<const Frame> frames, HeapStatistics* statistics) {
     std::vector<HeapBlock*> pending;
     pending.reserve(blocks_.size());
     const auto mark = [&](const Value& value) {
@@ -19,15 +20,14 @@ void Heap::collect(std::span<const RootRange> roots, HeapStatistics* statistics)
             }
         }
     };
-    for (const auto& root : roots) {
-        if (root.live_indices) {
-            for (const auto index : *root.live_indices) {
-                mark(root.values[index]);
-            }
-        } else {
-            for (const auto& value : root.values) {
-                mark(value);
-            }
+    std::ranges::for_each(globals, mark);
+    for (const auto& frame : frames) {
+        for (const auto index : frame.live_locals()) {
+            mark(frame.locals[index]);
+        }
+        std::ranges::for_each(frame.operands, mark);
+        for (const auto& handler : frame.handlers) {
+            std::ranges::for_each(handler.operands, mark);
         }
     }
     while (!pending.empty()) {

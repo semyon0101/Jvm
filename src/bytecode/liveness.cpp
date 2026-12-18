@@ -6,7 +6,7 @@
 namespace svm::bytecode {
 namespace {
 
-// Bound the cost of this optional optimization for very large bytecode files.
+// Bound the cost of building root maps while linking.
 constexpr std::size_t map_budget = 64 * 1024 * 1024;
 constexpr std::size_t scratch_budget = 64 * 1024 * 1024;
 constexpr std::size_t work_limit = 64 * 1024 * 1024;
@@ -41,7 +41,7 @@ bool needs_root_map(Opcode opcode) {
 }
 
 bool overwrites_local(const Instruction& instruction, std::size_t slot) {
-    return (instruction.opcode == Opcode::Store || instruction.opcode == Opcode::ClearLocal)
+    return instruction.opcode == Opcode::Store
         && std::cmp_equal(instruction.operand, slot);
 }
 
@@ -49,7 +49,6 @@ bool can_dispatch_exception(Opcode opcode) {
     // These operations neither allocate nor raise a catchable VM fault for valid code.
     // All other operations can conservatively be treated as potentially throwing.
     switch (opcode) {
-        case Opcode::ClearLocal:
         case Opcode::Jmp:
         case Opcode::Halt:
             return false;
@@ -93,10 +92,11 @@ Predecessors build_predecessors(const Function& function) {
 
 std::vector<LocalRootMap> analyze(const Function& function, std::size_t& remaining_bytes) {
     const auto& code = function.code;
-    constexpr auto max_mapped_locals = std::size_t{std::numeric_limits<std::uint16_t>::max()} + 1;
-    if (function.local_count == 0 || function.local_count > max_mapped_locals
-        || remaining_bytes == 0) {
+    if (function.local_count == 0) {
         return {};
+    }
+    if (function.local_count - 1 > std::numeric_limits<std::uint16_t>::max()) {
+        throw std::runtime_error("too many locals for root maps in '" + function.name + "'");
     }
 
     std::size_t site_count = 0;
@@ -107,49 +107,53 @@ std::vector<LocalRootMap> analyze(const Function& function, std::size_t& remaini
         }
         has_loads = has_loads || instruction.opcode == Opcode::Load;
     }
-    if (site_count == 0 || site_count > remaining_bytes / sizeof(LocalRootMap)
-        || (has_loads && !within_scratch_budget(function))) {
+    if (site_count == 0) {
         return {};
     }
+    if (has_loads && !within_scratch_budget(function)) {
+        throw std::runtime_error("local liveness scratch limit exceeded in '" + function.name + "'");
+    }
 
+    const auto charge = [&](std::size_t count, std::size_t size) {
+        if (count > remaining_bytes / size) {
+            throw std::runtime_error("local root map limit exceeded in '" + function.name + "'");
+        }
+        remaining_bytes -= count * size;
+    };
+    charge(site_count, sizeof(LocalRootMap));
     std::vector<LocalRootMap> roots;
     roots.reserve(site_count);
-    if (!has_loads) {
-        // No local is ever read. Empty maps exclude every local root without a graph traversal.
-        const auto bytes = roots.capacity() * sizeof(LocalRootMap);
-        if (bytes > remaining_bytes) {
-            return {};
-        }
-        for (std::size_t pc = 0; pc < code.size(); ++pc) {
-            if (needs_root_map(code[pc].opcode)) {
-                roots.push_back({pc, {}});
-            }
-        }
-        remaining_bytes -= bytes;
-        return roots;
-    }
-    std::vector<std::size_t> site_indices(code.size(), no_map);
-    std::vector<std::vector<std::size_t>> uses(function.local_count);
+    charge(roots.capacity() - site_count, sizeof(LocalRootMap));
     for (std::size_t pc = 0; pc < code.size(); ++pc) {
         if (needs_root_map(code[pc].opcode)) {
-            site_indices[pc] = roots.size();
             roots.push_back({pc, {}});
         }
+    }
+    if (!has_loads) {
+        return roots;
+    }
+
+    std::vector<std::size_t> site_indices(code.size(), no_map);
+    for (std::size_t i = 0; i < roots.size(); ++i) {
+        site_indices[roots[i].instruction] = i;
+    }
+    std::vector<std::vector<std::size_t>> uses(function.local_count);
+    for (std::size_t pc = 0; pc < code.size(); ++pc) {
         if (code[pc].opcode == Opcode::Load) {
             uses.at(static_cast<std::size_t>(code[pc].operand)).push_back(pc);
         }
     }
-    std::size_t bytes = roots.capacity() * sizeof(LocalRootMap);
-    if (bytes > remaining_bytes) {
-        return {};
-    }
-
     const auto predecessors = build_predecessors(function);
     // Each slot is visited independently. Marking by slot number avoids clearing a
     // per-instruction bitmap every time and avoids a dense instructions x locals matrix.
     std::vector<std::size_t> visited(code.size(), 0);
     std::vector<std::size_t> pending;
     std::size_t work = 0;
+    const auto check_work = [&] {
+        if (++work > work_limit) {
+            throw std::runtime_error("local liveness work limit exceeded in '" + function.name + "'");
+        }
+    };
     for (std::size_t slot = 0; slot < uses.size(); ++slot) {
         const auto enqueue = [&](std::size_t pc) {
             if (visited[pc] != slot + 1) {
@@ -163,22 +167,15 @@ std::vector<LocalRootMap> analyze(const Function& function, std::size_t& remaini
         while (!pending.empty()) {
             const auto pc = pending.back();
             pending.pop_back();
-            if (++work > work_limit) {
-                return {};
-            }
+            check_work();
             if (site_indices[pc] != no_map) {
                 auto& locals = roots[site_indices[pc]].locals;
                 const auto old_capacity = locals.capacity();
                 locals.push_back(static_cast<std::uint16_t>(slot));
-                bytes += (locals.capacity() - old_capacity) * sizeof(std::uint16_t);
-                if (bytes > remaining_bytes) {
-                    return {};
-                }
+                charge(locals.capacity() - old_capacity, sizeof(std::uint16_t));
             }
             for (const auto& edge : predecessors[pc]) {
-                if (++work > work_limit) {
-                    return {};
-                }
+                check_work();
                 // A normal store kills the previous value. A handler can still
                 // observe it when the operation fails before completing the store.
                 if (edge.exceptional || !overwrites_local(code[edge.instruction], slot)) {
@@ -187,7 +184,6 @@ std::vector<LocalRootMap> analyze(const Function& function, std::size_t& remaini
             }
         }
     }
-    remaining_bytes -= bytes;
     return roots;
 }
 
@@ -199,8 +195,7 @@ void analyze_local_liveness(std::span<Function> functions) {
         try {
             function.local_roots = analyze(function, remaining_bytes);
         } catch (const std::bad_alloc&) {
-            // The interpreter can always scan all locals when no map is available.
-            function.local_roots.clear();
+            throw std::runtime_error("out of memory building local root maps for '" + function.name + "'");
         }
     }
 }

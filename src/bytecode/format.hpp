@@ -15,7 +15,7 @@ struct InstructionSpec {
 inline constexpr InstructionSpec instructions[] = {
     {"push", Opcode::Push, Operand::Value},
     {"load", Opcode::Load, Operand::Local}, {"store", Opcode::Store, Operand::Local},
-    {"clearlocal", Opcode::ClearLocal, Operand::Local}, {"drop", Opcode::Drop},
+    {"drop", Opcode::Drop},
     {"add", Opcode::Add}, {"sub", Opcode::Sub}, {"mul", Opcode::Mul},
     {"div", Opcode::Div}, {"mod", Opcode::Mod},
     {"eq", Opcode::Eq}, {"ne", Opcode::Ne}, {"lt", Opcode::Lt},

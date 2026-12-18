@@ -11,7 +11,6 @@ namespace svm::language::detail {
 
 struct Loop {
     std::size_t head;
-    std::size_t scope_depth;
     std::vector<std::size_t> exits;
 };
 
@@ -61,7 +60,7 @@ private:
     }
 
     Local declare(const Token& name, std::string type, bool check_on_read = false) {
-        return scopes_.declare(name, std::move(type), check_on_read, emitting_);
+        return scopes_.declare(name, std::move(type), check_on_read);
     }
 
     const Local* find_local(const std::string& name) const {
@@ -152,16 +151,6 @@ private:
     std::optional<std::string> builtin(const std::string& name, const Expr& expr);
     std::string call_function(const Expr& expr, const Function& function, std::string target, bool external = false);
     bool statement(const Statement& statement);
-    void clear_slot(const Token& where, std::size_t index) {
-        emit(where, Opcode::ClearLocal, static_cast<Word>(index));
-    }
-
-    void clear_scopes(const Token& where, std::size_t depth) {
-        for (const auto slot : scopes_.leaving(depth)) {
-            clear_slot(where, slot);
-        }
-    }
-
     bool block(const Statement& body, bool new_scope = true, std::size_t start = 0);
 
     const Module& module_;

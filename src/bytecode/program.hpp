@@ -17,7 +17,7 @@ namespace svm {
 using Word = std::int64_t;
 
 enum class Opcode {
-    Push, Load, Store, ClearLocal, Drop,
+    Push, Load, Store, Drop,
     Add, Sub, Mul, Div, Mod,
     Eq, Ne, Lt, Le, Gt, Ge,
     Jmp, Jz, Read, Write, Halt,
@@ -45,7 +45,7 @@ struct Function {
     std::size_t arity;
     std::size_t local_count;
     std::vector<Instruction> code;
-    // Maps are sorted by instruction index. A missing map means all locals are roots.
+    // Maps are sorted by instruction index. Each call and allocation with locals has a map.
     std::vector<LocalRootMap> local_roots = {};
 };
 

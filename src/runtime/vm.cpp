@@ -119,16 +119,7 @@ int run(const Program& program, std::istream& input, std::ostream& output,
         if (!force && !heap.collection_due()) {
             return;
         }
-        std::vector<RootRange> roots;
-        roots.push_back({globals});
-        for (const auto& frame : frames) {
-            roots.push_back({frame.locals, frame.live_locals()});
-            roots.push_back({frame.operands});
-            for (const auto& handler : frame.handlers) {
-                roots.push_back({handler.operands});
-            }
-        }
-        heap.collect(roots, heap_statistics);
+        heap.collect(globals, frames, heap_statistics);
     };
     for (;;) {
         auto& frame = frames.back();
@@ -162,9 +153,6 @@ int run(const Program& program, std::istream& input, std::ostream& output,
                     break;
                 case Opcode::Store:
                     frame.locals[index()] = pop();
-                    break;
-                case Opcode::ClearLocal:
-                    frame.locals[index()] = Word{0};
                     break;
                 case Opcode::Drop:
                     pop();

@@ -47,9 +47,6 @@ bool Generator::block(const Statement& body, bool new_scope, std::size_t start) 
         }
     }
     if (new_scope) {
-        if (emitting_) {
-            clear_scopes(body.token, scopes_.depth() - 1);
-        }
         scopes_.close();
     }
     emitting_ = was_emitting;
@@ -104,7 +101,7 @@ bool Generator::statement(const Statement& syntax) {
             const auto head = code_.size();
             require_type("int", generate(expressions.front()), first);
             const auto exit = emit(first, Opcode::Jz);
-            loops_.push_back({head, scopes_.depth(), {}});
+            loops_.push_back({head, {}});
             if (!block(syntax.blocks.front())) {
                 patch(emit(first, Opcode::Jmp), head);
             }
@@ -123,7 +120,6 @@ bool Generator::statement(const Statement& syntax) {
             if (!emitting_) {
                 return true;
             }
-            clear_scopes(first, loops_.back().scope_depth);
             const auto branch = emit(first, Opcode::Jmp);
             if (syntax.kind == StatementKind::Break) {
                 loops_.back().exits.push_back(branch);
@@ -134,7 +130,6 @@ bool Generator::statement(const Statement& syntax) {
         }
         case StatementKind::Try: {
             const auto handler = emit(first, Opcode::Try);
-            const auto first_slot = scopes_.mark();
             const bool try_terminated = block(syntax.blocks.front());
             // The loader needs a matching endtry even if the protected block terminates.
             emit(first, Opcode::Endtry);
@@ -147,13 +142,7 @@ bool Generator::statement(const Statement& syntax) {
             scopes_.open();
             const auto error = declare(name, "int");
             emit(name, Opcode::Store, static_cast<Word>(error.index));
-            for (const auto slot : scopes_.since(first_slot)) {
-                clear_slot(name, slot);
-            }
             const bool catch_terminated = block(syntax.blocks[1], false);
-            if (!catch_terminated) {
-                clear_scopes(name, scopes_.depth() - 1);
-            }
             scopes_.close();
             if (end) {
                 patch_here(*end);
