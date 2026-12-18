@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,6 +20,9 @@ struct Token {
     std::size_t line;
     std::size_t column;
 };
+
+struct Expr;
+struct Statement;
 
 struct Parameter {
     Token name;
@@ -40,12 +45,14 @@ struct Function {
     std::optional<std::size_t> body;
     bool exported = false;
     MemberModifiers modifiers;
+    std::shared_ptr<const Statement> syntax = {};
 };
 
 struct Field {
     Parameter declaration;
     std::optional<std::size_t> initializer;
     MemberModifiers modifiers;
+    std::shared_ptr<const Expr> syntax = {};
 };
 
 struct Class {
@@ -66,6 +73,7 @@ struct Class {
     std::optional<std::string> type_argument;
     std::string template_name;
     bool types_resolved = false;
+    std::map<std::string, Function> requirements = {};
 };
 
 struct Module {
@@ -86,8 +94,20 @@ bool is_template(const Class& type);
 class Parser {
 public:
     explicit Parser(const Module& module) : module_(module) {}
-    Parser(const Module& module, std::size_t position, const Modules& modules)
-        : module_(module), position_(position), modules_(&modules) {}
+    Parser(const Module& module, std::size_t position, const std::set<std::string>& generic_names,
+           std::string_view type_parameter = {})
+        : module_(module), position_(position), generic_names_(&generic_names), type_parameter_(type_parameter) {}
+
+    static constexpr std::size_t nesting_limit = 128;
+    class Nesting {
+    public:
+        explicit Nesting(Parser& parser);
+        ~Nesting() { --parser_.depth_; }
+        Nesting(const Nesting&) = delete;
+        Nesting& operator=(const Nesting&) = delete;
+    private:
+        Parser& parser_;
+    };
 
     const Token& peek(std::size_t offset = 0) const;
     Token take();
@@ -104,7 +124,9 @@ private:
 
     const Module& module_;
     std::size_t position_ = 0;
-    const Modules* modules_ = nullptr;
+    const std::set<std::string>* generic_names_ = nullptr;
+    std::string_view type_parameter_;
+    std::size_t depth_ = 0;
 };
 
 Module read_module(const std::filesystem::path& path);

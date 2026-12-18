@@ -1,10 +1,19 @@
 #include "expression.hpp"
+#include "lexer.hpp"
 
 #include <algorithm>
 #include <utility>
 
 namespace svm::language {
 namespace {
+
+void append(Parser& parser, Expr& expression, Expr operand) {
+    expression.depth = std::max(expression.depth, operand.depth + 1);
+    if (expression.depth > Parser::nesting_limit) {
+        parser.error(expression.token, "expression nesting limit exceeded");
+    }
+    expression.operands.push_back(std::move(operand));
+}
 
 Expr primary(Parser& parser) {
     auto token = parser.take();
@@ -20,7 +29,7 @@ Expr primary(Parser& parser) {
         auto type = parser.type_name();
         if (parser.match("[")) {
             Expr result{ExprKind::NewArray, std::move(type), {}};
-            result.operands.push_back(expression(parser));
+            append(parser, result, expression(parser));
             parser.expect("]");
             return result;
         }
@@ -28,19 +37,21 @@ Expr primary(Parser& parser) {
         Expr result{ExprKind::New, std::move(type), {}};
         if (!parser.match(")")) {
             do {
-                result.operands.push_back(expression(parser));
+                append(parser, result, expression(parser));
             } while (parser.match(","));
             parser.expect(")");
         }
         return result;
     }
-    if (token.kind == TokenKind::Name) {
+    if (token.kind == TokenKind::Name
+        && (!is_keyword(token.text) || token.text == "this" || token.text == "super")) {
         return {ExprKind::Name, std::move(token), {}};
     }
     parser.error(token, "expected an expression");
 }
 
 Expr unary(Parser& parser) {
+    const Parser::Nesting nesting(parser);
     if (parser.peek().text == "-" || parser.peek().text == "!") {
         auto operation = parser.take();
         if (operation.text == "-" && parser.peek().kind == TokenKind::Number) {
@@ -49,7 +60,7 @@ Expr unary(Parser& parser) {
             return {ExprKind::Literal, std::move(negative), {}};
         }
         Expr result{ExprKind::Unary, std::move(operation), {}};
-        result.operands.push_back(unary(parser));
+        append(parser, result, unary(parser));
         return result;
     }
 
@@ -58,20 +69,20 @@ Expr unary(Parser& parser) {
         auto punctuation = parser.peek();
         if (parser.match(".")) {
             Expr member{ExprKind::Member, parser.name(), {}};
-            member.operands.push_back(std::move(result));
+            append(parser, member, std::move(result));
             result = std::move(member);
         } else if (parser.match("[")) {
             Expr item{ExprKind::Index, std::move(punctuation), {}};
-            item.operands.push_back(std::move(result));
-            item.operands.push_back(expression(parser));
+            append(parser, item, std::move(result));
+            append(parser, item, expression(parser));
             parser.expect("]");
             result = std::move(item);
         } else if (parser.match("(")) {
             Expr call{ExprKind::Call, std::move(punctuation), {}};
-            call.operands.push_back(std::move(result));
+            append(parser, call, std::move(result));
             if (!parser.match(")")) {
                 do {
-                    call.operands.push_back(expression(parser));
+                    append(parser, call, expression(parser));
                 } while (parser.match(","));
                 parser.expect(")");
             }
@@ -85,6 +96,7 @@ Expr unary(Parser& parser) {
 }  // namespace
 
 Expr expression(Parser& parser, int minimum) {
+    const Parser::Nesting nesting(parser);
     auto left = unary(parser);
     for (;;) {
         const auto binary = std::ranges::find(operators, parser.peek().text, &BinaryOperator::spelling);
@@ -98,12 +110,12 @@ Expr expression(Parser& parser, int minimum) {
             && parser.match("=")) {
             op.text = ">=";
         }
-        combined.operands.push_back(std::move(left));
-        if (binary->instruction == "is" || binary->instruction == "cast") {
+        append(parser, combined, std::move(left));
+        if (binary->kind == BinaryKind::Is || binary->kind == BinaryKind::Cast) {
             combined.kind = ExprKind::TypeCheck;
-            combined.operands.push_back({ExprKind::Name, parser.type_name(/*allow_comparison=*/true), {}});
+            append(parser, combined, {ExprKind::Name, parser.type_name(/*allow_comparison=*/true), {}});
         } else {
-            combined.operands.push_back(expression(parser, binary->precedence + 1));
+            append(parser, combined, expression(parser, binary->precedence + 1));
         }
         left = std::move(combined);
     }

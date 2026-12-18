@@ -1,0 +1,188 @@
+#include "heap.hpp"
+
+#include <algorithm>
+
+namespace svm::runtime {
+
+Heap::Heap(std::span<const Class> classes, std::span<const ArrayElement> elements)
+    : classes_(classes), elements_(elements) {}
+
+void Heap::collect(std::span<const std::span<const Value>> roots, HeapStatistics* statistics) {
+    std::vector<HeapBlock*> pending;
+    pending.reserve(blocks_.size());
+    const auto mark = [&](std::span<const Value> values) {
+        for (const auto& value : values) {
+            if (const auto* reference = std::get_if<Reference>(&value)) {
+                const auto block = blocks_.find(reference->id);
+                if (block != blocks_.end() && !block->second.marked) {
+                    block->second.marked = true;
+                    pending.push_back(&block->second);
+                }
+            }
+        }
+    };
+    for (const auto root : roots) {
+        mark(root);
+    }
+    while (!pending.empty()) {
+        const auto* block = pending.back();
+        pending.pop_back();
+        mark(block->cells);
+    }
+
+    const auto before = blocks_.size();
+    std::size_t live_cost = 0;
+    std::erase_if(blocks_, [](const auto& item) { return !item.second.marked; });
+    for (auto& [id, block] : blocks_) {
+        block.marked = false;
+        live_cost += block.cells.size() + 1;
+    }
+    allocation_budget_ = std::max(minimum_budget, live_cost);
+    if (statistics) {
+        ++statistics->collections;
+        statistics->reclaimed_blocks += before - blocks_.size();
+    }
+}
+
+Reference Heap::allocate(Word length, std::optional<std::size_t> element_type) {
+    constexpr Word limit = 65'536;
+    if (length < 0 || length > limit) {
+        throw Fault{FaultCode::Allocation, "heap allocation size must be between 0 and " + std::to_string(limit)};
+    }
+    return allocate_block(std::nullopt, static_cast<std::size_t>(length), element_type);
+}
+
+Reference Heap::allocate_object(std::size_t class_id, std::size_t field_count) {
+    return allocate_block(class_id, field_count);
+}
+
+void Heap::release(Value value) {
+    if (blocks_.erase(reference_id(value)) == 0) {
+        throw Fault{FaultCode::InvalidReference, "invalid or freed heap reference"};
+    }
+}
+
+Word Heap::length(Value value) {
+    return static_cast<Word>(array(value).cells.size());
+}
+
+void Heap::check_array_type(Value value, std::size_t element) {
+    if (array(value).element_type != element) {
+        throw Fault{FaultCode::InvalidType, "array has a different element type"};
+    }
+}
+
+bool Heap::is_array(Value value, std::optional<std::size_t> element) {
+    if (!std::holds_alternative<Reference>(value)) {
+        return false;
+    }
+    const auto& storage = block(value);
+    return !storage.class_id && (!element || storage.element_type == element);
+}
+
+Value Heap::read_cell(Value reference, Word index) {
+    const auto& storage = array(reference);
+    const auto value = storage.cells[offset(storage, index)];
+    check_element(value, storage.element_type);
+    return value;
+}
+
+void Heap::write_cell(Value reference, Word index, Value value) {
+    auto& storage = array(reference);
+    const auto position = offset(storage, index);
+    check_element(value, storage.element_type);
+    storage.cells[position] = value;
+}
+
+HeapBlock& Heap::object(Value value, std::size_t class_index) {
+    auto& storage = block(value);
+    if (matches(storage, class_index)) {
+        return storage;
+    }
+    throw Fault{FaultCode::InvalidType, "expected an object of the specified class"};
+}
+
+bool Heap::is_instance(Value value, std::size_t class_index) {
+    return std::holds_alternative<Reference>(value) && matches(block(value), class_index);
+}
+
+Value& Heap::field(Value value, const FieldRef& ref) {
+    return object(value, ref.class_index).cells[ref.field_index];
+}
+
+bool Heap::matches(const HeapBlock& storage, std::size_t expected) const {
+    for (auto type = storage.class_id; type; type = classes_[*type].base) {
+        const auto& interfaces = classes_[*type].interfaces;
+        if (*type == expected || std::ranges::find(interfaces, expected) != interfaces.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::size_t Heap::offset(const HeapBlock& storage, Word index) {
+    if (index < 0 || std::cmp_greater_equal(index, storage.cells.size())) {
+        throw Fault{FaultCode::HeapIndex, "heap index out of range: " + std::to_string(index)};
+    }
+    return static_cast<std::size_t>(index);
+}
+
+void Heap::check_element(Value value, std::optional<std::size_t> type) {
+    if (!type) {
+        return;
+    }
+    const auto& element = elements_[*type];
+    switch (element.kind) {
+        case ElementKind::Integer:
+            if (!std::holds_alternative<Word>(value)) {
+                throw Fault{FaultCode::InvalidType, "array element must be an integer"};
+            }
+            break;
+        case ElementKind::Object:
+            object(value, element.index);
+            break;
+        case ElementKind::Array:
+            array(value);
+            break;
+        case ElementKind::TypedArray:
+            check_array_type(value, element.index);
+            break;
+    }
+}
+
+Reference Heap::allocate_block(std::optional<std::size_t> class_id, std::size_t size,
+                             std::optional<std::size_t> element_type) {
+    if (next_id_ == 0) {
+        throw Fault{FaultCode::Allocation, "heap reference space exhausted"};
+    }
+    const Reference reference{next_id_};
+    blocks_.emplace(reference.id, HeapBlock{class_id, std::vector<Value>(size), element_type});
+    allocation_budget_ -= std::min(allocation_budget_, size + 1);
+    ++next_id_;
+    return reference;
+}
+
+std::uint64_t Heap::reference_id(Value value) {
+    if (const auto* reference = std::get_if<Reference>(&value)) {
+        return reference->id;
+    }
+    throw Fault{FaultCode::InvalidType, "expected a heap reference"};
+}
+
+HeapBlock& Heap::block(Value value) {
+    const auto it = blocks_.find(reference_id(value));
+    if (it == blocks_.end()) {
+        throw Fault{FaultCode::InvalidReference, "invalid or freed heap reference"};
+    }
+    return it->second;
+}
+
+HeapBlock& Heap::array(Value value) {
+    auto& storage = block(value);
+    if (storage.class_id.has_value()) {
+        throw Fault{FaultCode::InvalidType, "expected an array"};
+    }
+    return storage;
+}
+
+}  // namespace svm::runtime

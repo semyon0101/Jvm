@@ -17,7 +17,7 @@ namespace svm {
 using Word = std::int64_t;
 
 enum class Opcode {
-    Push, Load, Store,
+    Push, Load, Store, ClearLocal, Drop,
     Add, Sub, Mul, Div, Mod,
     Eq, Ne, Lt, Le, Gt, Ge,
     Jmp, Jz, Read, Write, Halt,
@@ -84,6 +84,8 @@ struct ModuleSource {
     std::istream& stream;
 };
 
+namespace bytecode { struct Module; }
+
 class Program {
 public:
     const std::vector<Function>& functions() const { return functions_; }
@@ -95,8 +97,7 @@ public:
     std::size_t global_count() const { return global_count_; }
 
 private:
-    friend Program load_program(std::span<const ModuleSource> sources);
-    friend Program load_program_files(std::span<const char* const> paths);
+    friend Program link_program(std::vector<bytecode::Module> modules);
     Program(std::vector<Function> functions, std::vector<Class> classes,
             std::vector<FieldRef> field_refs, std::vector<MethodRef> method_refs,
             std::vector<ArrayElement> array_elements, std::size_t entry, std::size_t global_count)

@@ -1,93 +1,14 @@
 #include "language.hpp"
+#include "lexer.hpp"
 
 #include <algorithm>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <utility>
 
 namespace svm::language {
 namespace {
-
-bool name_start(char ch) {
-    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
-}
-
-bool digit(char ch) {
-    return ch >= '0' && ch <= '9';
-}
-
-bool name_part(char ch) {
-    return name_start(ch) || digit(ch);
-}
-
-[[noreturn]] void error(const std::string& path, const Token& token, std::string_view message) {
-    throw std::runtime_error(path + ":" + std::to_string(token.line) + ":" + std::to_string(token.column)
-                             + ": " + std::string(message));
-}
-
-std::vector<Token> lex(std::string_view source, const std::string& path) {
-    std::vector<Token> tokens;
-    std::size_t line = 1;
-    std::size_t column = 1;
-    for (std::size_t pos = 0; pos < source.size();) {
-        const auto start = pos;
-        const char ch = source[pos];
-        if (ch == '\n') {
-            ++line;
-            column = 1;
-            ++pos;
-            continue;
-        }
-        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\f' || ch == '\v') {
-            ++pos;
-            ++column;
-            continue;
-        }
-        if (ch == '/' && source.substr(pos, 2) == "//") {
-            const auto end = source.find('\n', pos);
-            pos = end == std::string_view::npos ? source.size() : end;
-            continue;
-        }
-
-        TokenKind kind = TokenKind::Punctuation;
-        if (name_start(ch)) {
-            kind = TokenKind::Name;
-            while (pos < source.size() && name_part(source[pos])) {
-                ++pos;
-            }
-        } else if (digit(ch)) {
-            kind = TokenKind::Number;
-            while (pos < source.size() && digit(source[pos])) {
-                ++pos;
-            }
-        } else {
-            const auto pair = source.substr(pos, 2);
-            // Leave '>' separate: Box<int>=value closes a type before assignment.
-            if (pair == "==" || pair == "!=" || pair == "<="
-                || pair == "->" || pair == "&&" || pair == "||") {
-                pos += 2;
-            } else if (std::string_view("(){}[],;:.=+-*/%!<>").find(ch) != std::string_view::npos) {
-                ++pos;
-            } else {
-                error(path, {kind, std::string(1, ch), line, column}, "unexpected character");
-            }
-        }
-        tokens.push_back({kind, std::string(source.substr(start, pos - start)), line, column});
-        column += pos - start;
-    }
-    tokens.push_back({TokenKind::End, "", line, column});
-    return tokens;
-}
-
-bool keyword(std::string_view text) {
-    constexpr std::string_view words[] = {
-        "fn", "class", "extends", "field", "import", "export", "let", "if", "else", "while", "break",
-        "continue", "try", "catch", "throw", "return", "new", "this", "true", "false",
-        "interface", "implements", "abstract", "final", "sealed", "permits", "constructor",
-        "public", "private", "protected", "static", "super", "is", "instanceof", "as",
-    };
-    return std::ranges::find(words, text) != std::end(words);
-}
 
 Function function(Parser& parser, Token name, bool exported = false, MemberModifiers modifiers = {}) {
     Function result{std::move(name), {}, {}, std::nullopt, exported, modifiers};
@@ -298,7 +219,7 @@ Token Parser::expect(std::string_view text) {
 
 Token Parser::name() {
     auto token = take();
-    if (token.kind != TokenKind::Name || keyword(token.text)) {
+    if (token.kind != TokenKind::Name || is_keyword(token.text)) {
         error(token, "expected an identifier");
     }
     return token;
@@ -308,39 +229,28 @@ std::string Parser::type() {
     return match(":") ? type_name().text : "";
 }
 
-std::string qualified_name(const Module& module, std::string_view name) {
-    return name.find('.') == std::string_view::npos ? module.name + "." + std::string(name) : std::string(name);
-}
-
-const Class* lookup_class(const Modules& modules, std::string_view name) {
-    const auto dot = name.find('.');
-    if (dot == std::string_view::npos) {
-        return nullptr;
+Parser::Nesting::Nesting(Parser& parser) : parser_(parser) {
+    if (parser_.depth_ >= nesting_limit) {
+        parser_.error(parser_.peek(), "syntax nesting limit exceeded");
     }
-    const auto module = modules.find(std::string(name.substr(0, dot)));
-    if (module == modules.end()) {
-        return nullptr;
-    }
-    const auto type = module->second.classes.find(std::string(name.substr(dot + 1)));
-    return type == module->second.classes.end() ? nullptr : &type->second;
-}
-
-bool is_template(const Class& type) {
-    return type.type_parameter && !type.type_argument;
+    ++parser_.depth_;
 }
 
 bool Parser::is_generic_type(const std::string& name) const {
-    if (!modules_) {
-        throw std::logic_error("type lookup requires loaded modules");
-    }
-    const auto* type = lookup_class(*modules_, qualified_name(module_, name));
-    return type && is_template(*type);
+    return name != type_parameter_ && generic_names_ && generic_names_->contains(name);
 }
 
 Token Parser::type_name(bool allow_comparison) {
+    const Nesting nesting(*this);
     auto token = name();
     if (match(".")) {
-        token.text += "." + name().text;
+        const auto member = name();
+        if (member.text.starts_with("_sl_")) {
+            error(member, "reserved compiler type name");
+        }
+        token.text += "." + member.text;
+    } else if (token.text.starts_with("_sl_")) {
+        error(token, "reserved compiler type name");
     }
     // After 'as' or 'is', '<' starts a comparison unless the type takes an argument.
     if (peek().text == "<" && (!allow_comparison || is_generic_type(token.text))) {
@@ -349,22 +259,30 @@ Token Parser::type_name(bool allow_comparison) {
         expect(">");
         token.text += ">";
     }
+    std::size_t dimensions = 0;
     while (peek().text == "[" && peek(1).text == "]") {
+        if (++dimensions > nesting_limit) {
+            error(token, "type nesting limit exceeded");
+        }
         expect("[");
         expect("]");
         token.text += "[]";
+    }
+    const auto nesting_count = std::ranges::count(token.text, '[') + std::ranges::count(token.text, '<');
+    if (std::cmp_greater(nesting_count, nesting_limit)) {
+        error(token, "type nesting limit exceeded");
     }
     return token;
 }
 
 [[noreturn]] void Parser::error(const Token& token, std::string_view message) const {
-    language::error(module_.path, token, message);
+    source_error(module_.path, token, message);
 }
 
 Module read_module(const std::filesystem::path& path) {
     const auto name = path.stem().string();
     const auto filename = path.string();
-    if (name.empty() || !name_start(name.front()) || !std::ranges::all_of(name, name_part) || keyword(name)) {
+    if (!valid_identifier(name) || is_keyword(name)) {
         throw std::runtime_error(filename + ": invalid module name in filename");
     }
     std::ifstream input(path);
