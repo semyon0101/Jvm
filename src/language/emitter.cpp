@@ -1,6 +1,7 @@
 #include "emitter.hpp"
-#include "generator.hpp"
+#include "types.hpp"
 #include "format.hpp"
+#include "external_api.hpp"
 
 #include <ostream>
 
@@ -37,16 +38,15 @@ std::set<const Class*> exported_implementations(const Modules& modules,
     return visible;
 }
 
-void emit_module(std::ostream& output, const Module& module, Modules& modules,
+void emit_module(std::ostream& output, const Module& module, const Modules& modules,
+                 const detail::LoweredModule& lowered,
                  const std::set<const Class*>& visible, const std::set<const Class*>& linked) {
     output << "svm 1\nmodule " << module.name << "\n.source "
            << bytecode::encode_source_path(module.path) << "\n\n";
-    std::map<std::string, std::size_t> imports;
     for (const auto& [name, function] : module.functions) {
         if (function.exported) {
             output << "export " << name << '\n';
         }
-        detail::Generator(module, modules, function, nullptr, imports).write(output, name);
     }
     for (const auto& [name, type] : module.classes) {
         if (is_template(type)) {
@@ -61,6 +61,9 @@ void emit_module(std::ostream& output, const Module& module, Modules& modules,
             output << " extends " << qualified_name(module, type.base);
         }
         output << '\n';
+        if (!type.type_arguments.empty()) {
+            output << "    .display " << bytecode::encode_source_path(display_type(modules, class_name(type))) << '\n';
+        }
         if (type.is_abstract && !type.is_interface) {
             output << "    abstract\n";
         }
@@ -100,11 +103,6 @@ void emit_module(std::ostream& output, const Module& module, Modules& modules,
             if (export_members && function.modifiers.access != Access::Private) {
                 output << "export " << symbol << '\n';
             }
-            detail::Generator(module, modules, function, &type, imports).write(output, symbol);
-        }
-        for (const auto& [key, requirement] : type.requirements) {
-            const auto symbol = member_symbol(type, "requirement", key);
-            detail::Generator(module, modules, requirement, &type, imports).write(output, symbol);
         }
         if (type.is_interface) {
             continue;
@@ -114,31 +112,25 @@ void emit_module(std::ostream& output, const Module& module, Modules& modules,
         if (export_members) {
             output << "export " << member_symbol(type, "initialize") << '\n';
         }
-        const Function initializer{type.name, {}, {}, std::nullopt, false, {Access::Private, true, false, false}};
-        detail::Generator(module, modules, initializer, &type, imports).write_initializer(output, type);
-        if (has_instance_initializers(type)) {
-            const Function fields{type.name, {}, {}, std::nullopt, false, {}};
-            detail::Generator(module, modules, fields, &type, imports).write_field_initializer(output, type);
-        }
         if (type.constructors.empty()) {
             const auto fallback = implicit_constructor(type);
             const auto symbol = member_symbol(type, "ctor", signature(fallback));
             if (linked.contains(&type)) {
                 output << "export " << symbol << '\n';
             }
-            detail::Generator(module, modules, fallback, &type, imports).write(output, symbol);
         }
         for (const auto& [key, function] : type.constructors) {
             const auto symbol = member_symbol(type, "ctor", key);
             if (linked.contains(&type) && function.modifiers.access != Access::Private) {
                 output << "export " << symbol << '\n';
             }
-            detail::Generator(module, modules, function, &type, imports).write(output, symbol);
         }
     }
-    for (const auto& [name, arity] : imports) {
+    write_external_api(output, module);
+    for (const auto& [name, arity] : lowered.imports) {
         output << "import " << name << ' ' << arity << '\n';
     }
+    for (const auto& function : lowered.functions) detail::write_lowered_function(output, function);
 }
 
 }  // namespace svm::language

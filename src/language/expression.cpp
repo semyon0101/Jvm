@@ -29,8 +29,8 @@ Expr primary(Parser& parser) {
         if (!code) {
             parser.error(member, "unknown fault constant '" + name + "'");
         }
-        token.text = std::to_string(*code);
-        return {ExprKind::Literal, std::move(token), {}};
+        token.text = name;
+        return {ExprKind::FaultConstant, std::move(token), {}};
     }
     if (token.text == "(") {
         auto result = expression(parser);

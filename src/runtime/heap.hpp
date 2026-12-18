@@ -11,6 +11,7 @@ struct HeapBlock {
     std::vector<Value> cells;
     std::optional<std::size_t> element_type;
     bool marked = false;
+    HeapBlock* mark_next = nullptr;
 };
 
 struct Frame;
@@ -32,7 +33,7 @@ public:
     bool is_instance(Value value, std::size_t class_index);
     bool valid_exception(Value value) const;
     bool matches_exception(Value value, ExceptionFilter filter) const;
-    std::string describe_exception(Value value) const;
+    std::optional<std::string> reference_type(Reference reference) const;
     Value& field(Value value, const FieldRef& ref);
 
 private:

@@ -100,6 +100,13 @@ void parse_bodies(Modules& modules) {
                 }
             }
         }
+        for (const auto& [other_name, other] : modules) {
+            if (other.precompiled) {
+                for (const auto& [name, type] : other.classes) {
+                    if (type.exported && is_template(type)) generic_names.insert(other_name + "." + name);
+                }
+            }
+        }
         const auto parse_function = [&](Function& function, const Class* owner) {
             if (function.body) {
                 Parser parser(module, *function.body, generic_names, owner);

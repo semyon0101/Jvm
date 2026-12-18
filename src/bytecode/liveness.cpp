@@ -1,4 +1,5 @@
 #include "liveness.hpp"
+#include "format.hpp"
 
 #include <limits>
 #include <new>
@@ -17,27 +18,21 @@ struct Predecessor {
     bool exceptional;
 };
 
-bool within_scratch_budget(const Function& function) {
+std::optional<std::size_t> exceptional_edge_budget(const Function& function) {
     // Account for normal edges, the worklist, visited tags, use lists and site indices.
     // Exceptional edges have a separate budget because multiple filters can be skipped.
     constexpr auto per_instruction = sizeof(std::vector<Predecessor>)
         + 6 * sizeof(Predecessor) + 6 * sizeof(std::size_t);
     const auto local_lists = function.local_count * sizeof(std::vector<std::size_t>);
-    return local_lists < scratch_budget
-        && function.code.size() <= (scratch_budget - local_lists) / per_instruction;
+    if (local_lists >= scratch_budget || function.code.size() > (scratch_budget - local_lists) / per_instruction) {
+        return std::nullopt;
+    }
+    const auto remaining = scratch_budget - local_lists - function.code.size() * per_instruction;
+    return remaining / (2 * sizeof(Predecessor));
 }
 
 bool needs_root_map(Opcode opcode) {
-    switch (opcode) {
-        case Opcode::Call:
-        case Opcode::Invoke:
-        case Opcode::Alloc:
-        case Opcode::AllocTypedArray:
-        case Opcode::New:
-            return true;
-        default:
-            return false;
-    }
+    return instruction_spec(opcode)->safepoint;
 }
 
 bool overwrites_local(const Instruction& instruction, std::size_t slot) {
@@ -45,25 +40,12 @@ bool overwrites_local(const Instruction& instruction, std::size_t slot) {
         && std::cmp_equal(instruction.operand, slot);
 }
 
-bool can_dispatch_exception(Opcode opcode) {
-    // These operations neither allocate nor raise a catchable VM fault for valid code.
-    // All other operations can conservatively be treated as potentially throwing.
-    switch (opcode) {
-        case Opcode::Jmp:
-        case Opcode::Halt:
-            return false;
-        default:
-            return true;
-    }
-}
-
 using Predecessors = std::vector<std::vector<Predecessor>>;
 
-Predecessors build_predecessors(const Function& function) {
+Predecessors build_predecessors(const Function& function, std::size_t edge_limit) {
     const auto& code = function.code;
     Predecessors predecessors(code.size());
     std::size_t exceptional_edges = 0;
-    constexpr auto edge_limit = scratch_budget / (2 * sizeof(Predecessor));
     for (std::size_t pc = 0; pc < code.size(); ++pc) {
         const auto& instruction = code[pc];
         const auto add = [&](std::size_t target, bool exceptional = false) {
@@ -78,14 +60,12 @@ Predecessors build_predecessors(const Function& function) {
             default:
                 break;
         }
-        if (pc + 1 < code.size() && instruction.opcode != Opcode::Jmp
-            && instruction.opcode != Opcode::Ret && instruction.opcode != Opcode::Halt
-            && instruction.opcode != Opcode::Throw) {
+        if (pc + 1 < code.size() && instruction_spec(instruction.opcode)->falls_through) {
             add(pc + 1);
         }
         // The loader has already resolved and validated the enclosing try scope.
         // An exception observes the state before a possible local write.
-        if (can_dispatch_exception(instruction.opcode)) {
+        if (instruction_spec(instruction.opcode)->may_throw) {
             for (auto scope = instruction.scope; scope; scope = code.at(*scope).scope) {
                 if (++exceptional_edges > edge_limit) {
                     throw std::runtime_error("exceptional edge budget exceeded in '" + function.name + "'");
@@ -121,7 +101,8 @@ std::vector<LocalRootMap> analyze(const Function& function, std::size_t& remaini
     if (site_count == 0) {
         return {};
     }
-    if (has_loads && !within_scratch_budget(function)) {
+    const auto edge_budget = exceptional_edge_budget(function);
+    if (has_loads && !edge_budget) {
         throw std::runtime_error("local liveness scratch limit exceeded in '" + function.name + "'");
     }
 
@@ -154,7 +135,7 @@ std::vector<LocalRootMap> analyze(const Function& function, std::size_t& remaini
             uses.at(static_cast<std::size_t>(code[pc].operand)).push_back(pc);
         }
     }
-    const auto predecessors = build_predecessors(function);
+    const auto predecessors = build_predecessors(function, *edge_budget);
     // Each slot is visited independently. Marking by slot number avoids clearing a
     // per-instruction bitmap every time and avoids a dense instructions x locals matrix.
     std::vector<std::size_t> visited(code.size(), 0);

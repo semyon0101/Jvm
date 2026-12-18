@@ -1,6 +1,8 @@
 #include "types.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 
 namespace svm::language {
 
@@ -31,13 +33,32 @@ std::string class_name(const Class& type) {
 
 const Class* visible_class(const Modules& modules, const Module& module, std::string_view name) {
     const auto* type = lookup_class(modules, qualified_name(module, name));
-    if (!type || (type->module != module.name && (!type->exported || !module.imports.contains(type->module)))) {
+    if (!type || (type->module != module.name && (!type->exported || (!module.imports.contains(type->module) && !modules.at(type->module).precompiled)))) {
         return nullptr;
     }
     return type;
 }
 
 void normalize_class(Modules& modules, const Module& module, Class& type, std::size_t depth = 0);
+
+// A specialization's symbol depends only on the canonical template and argument
+// identities. Length delimiters prevent ambiguous concatenation; collisions are rejected.
+std::string specialization_symbol(std::string_view name, const std::vector<std::string>& arguments) {
+    std::uint64_t hash = 14695981039346656037ull;
+    const auto append = [&](std::string_view part) {
+        const auto encoded = std::to_string(part.size()) + ":" + std::string(part);
+        for (char byte : encoded) {
+            hash ^= static_cast<unsigned char>(byte);
+            hash *= 1099511628211ull;
+        }
+    };
+    append(name);
+    for (const auto& argument : arguments) append(argument);
+    char digits[16];
+    const auto [end, error] = std::to_chars(std::begin(digits), std::end(digits), hash, 16);
+    if (error != std::errc{}) throw std::logic_error("cannot encode specialization symbol");
+    return "_sl_type_" + std::string(digits, end);
+}
 
 namespace {
 
@@ -93,17 +114,17 @@ std::string display_type(const Modules& modules, const std::string& type) {
     return result;
 }
 
-std::string value_type(Modules& modules, const Module& module, std::string_view type,
+TypeId value_type(Modules& modules, const Module& module, std::string_view type,
                        const Token& where, const Parser& parser, const Class* owner, std::size_t depth) {
     if (depth >= Parser::nesting_limit) {
         parser.error(where, "type resolution nesting limit exceeded");
     }
     if (type.ends_with("[]")) {
         const auto element = value_type(modules, module, type.substr(0, type.size() - 2), where, parser, owner, depth + 1);
-        if (std::ranges::count(element, '[') >= static_cast<std::ptrdiff_t>(Parser::nesting_limit)) {
+        if (std::ranges::count(element.spelling(), '[') >= static_cast<std::ptrdiff_t>(Parser::nesting_limit)) {
             parser.error(where, "type nesting limit exceeded");
         }
-        return element.empty() ? "array" : element + "[]";
+        return element.array_of();
     }
     const auto angle = type.find('<');
     const auto name = type.substr(0, angle);
@@ -124,7 +145,7 @@ std::string value_type(Modules& modules, const Module& module, std::string_view 
     if (type.empty() || type == "any") {
         return {};
     }
-    if (type == "int" || type == "array") {
+    if (type == "int" || type == "fault" || type == "array") {
         return std::string(type);
     }
 
@@ -151,7 +172,7 @@ std::string value_type(Modules& modules, const Module& module, std::string_view 
     arguments.reserve(spellings.size());
     for (const auto spelling : spellings) {
         auto argument = value_type(modules, module, spelling, where, parser, owner, depth + 1);
-        arguments.push_back(argument.empty() ? "any" : std::move(argument));
+        arguments.push_back(argument.spelling());
     }
     // Validate declarations of an uninstantiated template without creating concrete classes.
     if (owner && is_template(*owner)) {
@@ -162,10 +183,16 @@ std::string value_type(Modules& modules, const Module& module, std::string_view 
     if (const auto existing = definition.specializations.find(key); existing != definition.specializations.end()) {
         return class_name(definition.classes.at(existing->second));
     }
+    if (definition.precompiled) {
+        parser.error(where, "generic specialization is not present in the precompiled module");
+    }
     if (definition.specializations.size() >= 256) {
         parser.error(where, "too many generic class specializations in module '" + definition.name + "'");
     }
-    const auto symbol = "_sl_type_" + std::to_string(definition.specializations.size());
+    const auto symbol = specialization_symbol(declared->name.text, arguments);
+    if (definition.classes.contains(symbol)) {
+        parser.error(where, "generic specialization symbol collision");
+    }
     auto instance = *declared;
     instance.template_name = instance.name.text;
     instance.name.text = symbol;
@@ -180,14 +207,14 @@ const Class* base_of(const Modules& modules, const Class& type) {
     return type.base.empty() ? nullptr : lookup_class(modules, qualified_name(modules.at(type.module), type.base));
 }
 
-bool subtype(const Modules& modules, const std::string& actual, const std::string& expected) {
-    if (actual == expected || (expected == "array" && actual.ends_with("[]"))) {
+bool subtype(const Modules& modules, const TypeId& actual, const TypeId& expected) {
+    if (actual == expected || (actual == "fault" && expected == "int") || (expected == "array" && actual.is_typed_array())) {
         return true;
     }
-    for (auto type = lookup_class(modules, actual); type; type = base_of(modules, *type)) {
+    for (auto type = lookup_class(modules, actual.spelling()); type; type = base_of(modules, *type)) {
         const auto& module = modules.at(type->module);
-        if (class_name(*type) == expected || std::ranges::any_of(type->interfaces, [&](const Token& name) {
-                return qualified_name(module, name.text) == expected;
+        if (class_name(*type) == expected.spelling() || std::ranges::any_of(type->interfaces, [&](const Token& name) {
+                return qualified_name(module, name.text) == expected.spelling();
             })) {
             return true;
         }
@@ -214,9 +241,9 @@ bool has_instance_initializers(const Class& type) {
 
 void normalize_function(Modules& modules, const Module& module, Function& function, const Class* owner, std::size_t depth = 0) {
     const Parser parser(module);
-    function.result = value_type(modules, module, function.result, function.name, parser, owner, depth);
+    function.result = value_type(modules, module, function.result.spelling(), function.name, parser, owner, depth);
     for (auto& parameter : function.parameters) {
-        parameter.type = value_type(modules, module, parameter.type, parameter.name, parser, owner, depth);
+        parameter.type = value_type(modules, module, parameter.type.spelling(), parameter.name, parser, owner, depth);
     }
 }
 
@@ -228,7 +255,7 @@ void normalize_class(Modules& modules, const Module& module, Class& type, std::s
     const Parser parser(module);
     for (auto& [field, info] : type.fields) {
         auto& declaration = info.declaration;
-        declaration.type = value_type(modules, module, declaration.type, declaration.name, parser, &type, depth);
+        declaration.type = value_type(modules, module, declaration.type.spelling(), declaration.name, parser, &type, depth);
     }
     const auto update_functions = [&](std::map<std::string, Function>& functions) {
         std::map<std::string, Function> normalized;
@@ -246,6 +273,7 @@ void normalize_class(Modules& modules, const Module& module, Class& type, std::s
 
 void normalize_types(Modules& modules) {
     for (const auto& [name, module] : modules) {
+        if (module.precompiled) continue;
         const Parser parser(module);
         for (const auto& [key, type] : module.classes) {
             if (!is_template(type)) {
@@ -253,13 +281,13 @@ void normalize_types(Modules& modules) {
             }
             for (const auto& [field, info] : type.fields) {
                 const auto& declaration = info.declaration;
-                value_type(modules, module, declaration.type, declaration.name, parser, &type);
+                value_type(modules, module, declaration.type.spelling(), declaration.name, parser, &type);
             }
             const auto validate_functions = [&](const auto& functions) {
                 for (const auto& [signature, function] : functions) {
-                    value_type(modules, module, function.result, function.name, parser, &type);
+                    value_type(modules, module, function.result.spelling(), function.name, parser, &type);
                     for (const auto& parameter : function.parameters) {
-                        value_type(modules, module, parameter.type, parameter.name, parser, &type);
+                        value_type(modules, module, parameter.type.spelling(), parameter.name, parser, &type);
                     }
                 }
             };
@@ -268,6 +296,7 @@ void normalize_types(Modules& modules) {
         }
     }
     for (auto& [name, module] : modules) {
+        if (module.precompiled) continue;
         for (auto& [key, function] : module.functions) {
             normalize_function(modules, module, function, nullptr);
         }

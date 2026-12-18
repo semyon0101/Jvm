@@ -30,6 +30,7 @@ Function function(Parser& parser, Token name, bool exported = false, MemberModif
     }
     if (parser.match("->")) {
         result.result = parser.type_name().text;
+        result.explicit_result = true;
     }
     if (modifiers.is_abstract || external) {
         parser.expect(";");
@@ -87,7 +88,7 @@ Class class_body(Parser& parser, bool is_interface, bool is_abstract, bool is_fi
         std::set<std::string> names;
         do {
             auto parameter = parser.name();
-            if (parameter.text == "int" || parameter.text == "array" || parameter.text == "any"
+            if (parameter.text == "int" || parameter.text == "fault" || parameter.text == "array" || parameter.text == "any"
                 || parameter.text.starts_with("_sl_")) {
                 parser.error(parameter, "reserved type name");
             }
@@ -175,7 +176,7 @@ Class class_body(Parser& parser, bool is_interface, bool is_abstract, bool is_fi
                 parser.error(name, "invalid constructor modifiers");
             }
             auto constructor = function(parser, name, false, modifiers);
-            if (!constructor.result.empty()) {
+            if (constructor.explicit_result) {
                 parser.error(name, "constructor cannot declare a return type");
             }
             const auto key = signature(constructor);
@@ -194,7 +195,7 @@ Class class_body(Parser& parser, bool is_interface, bool is_abstract, bool is_fi
 std::string signature(const Function& function) {
     std::string result = std::to_string(function.name.text.size()) + "_" + function.name.text;
     for (const auto& parameter : function.parameters) {
-        const auto type = parameter.type.empty() ? std::string("any") : parameter.type;
+        const auto& type = parameter.type.spelling();
         result += "_" + std::to_string(type.size()) + "_";
         for (const char byte : type) {
             constexpr std::string_view hex = "0123456789abcdef";
@@ -367,7 +368,7 @@ Module read_module(const std::filesystem::path& path) {
             type.module = module.name;
             type.exported = exported;
             const auto key = type.name;
-            if (key.text == "int" || key.text == "array" || key.text == "any" || key.text.starts_with("_sl_")) {
+            if (key.text == "int" || key.text == "fault" || key.text == "array" || key.text == "any" || key.text.starts_with("_sl_")) {
                 parser.error(key, "reserved type name");
             }
             if (!module.classes.emplace(key.text, std::move(type)).second) {

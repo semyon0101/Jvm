@@ -9,7 +9,7 @@ std::size_t Scopes::allocate(const Token& token) {
     return local_count_++;
 }
 
-Local Scopes::declare(const Token& name, std::string type, bool check_on_read) {
+Local Scopes::declare(const Token& name, TypeId type, bool check_on_read) {
     auto& scope = scopes_.back();
     if (scope.contains(name.text)) {
         diagnostics_.error(name, "duplicate local '" + name.text + "'");

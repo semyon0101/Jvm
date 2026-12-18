@@ -1,4 +1,5 @@
 #include "generator.hpp"
+#include "fault.hpp"
 
 #include <algorithm>
 #include <set>
@@ -25,18 +26,6 @@ Opcode binary_opcode(BinaryKind kind) {
 
 }  // namespace
 
-bool Generator::can_access(const Class& declaring, Access visibility) const {
-    return visibility == Access::Public || owner_ == &declaring
-        || (visibility == Access::Protected && owner_
-            && subtype(modules_, class_name(*owner_), class_name(declaring)));
-}
-
-void Generator::access(const Class& declaring, Access visibility, const Token& where) const {
-    if (!can_access(declaring, visibility)) {
-        parser_.error(where, "member of '" + declaring.name.text + "' is not accessible");
-    }
-}
-
 const Class* Generator::static_owner(const Expr& receiver) const {
     if (receiver.kind == ExprKind::Name && !find_local(receiver.token.text)) {
         return visible_class(modules_, module_, receiver.token.text);
@@ -51,7 +40,7 @@ const Class* Generator::static_owner(const Expr& receiver) const {
 void Generator::call_member(const Class& declaring, const std::string& symbol, std::size_t arity, const Token& where) {
     if (declaring.module != module_.name) {
         const auto name = declaring.module + "." + symbol;
-        imports_.try_emplace(name, arity);
+        if (emitting_) imports_.try_emplace(name, arity);
         emit_symbol(where, Opcode::Call, name);
     } else {
         emit_symbol(where, Opcode::Call, symbol);
@@ -67,7 +56,7 @@ void Generator::touch_static(const Class& type, const Token& where) {
     discard(where);
 }
 
-std::string Generator::field(const Expr& target, Opcode operation, const Expr* value) {
+TypeId Generator::field(const Expr& target, Opcode operation, const Expr* value) {
     const auto& receiver = target.operands.front();
     const auto* static_type = static_owner(receiver);
     const auto& type = static_type ? *static_type : receiver_type(receiver, target.token);
@@ -82,7 +71,7 @@ std::string Generator::field(const Expr& target, Opcode operation, const Expr* v
     if (member.modifiers.is_static != (static_type != nullptr)) {
         parser_.error(target.token, "field requires the matching class or instance receiver");
     }
-    access(*declaring, member.modifiers.access, target.token);
+    resolver_.access(*declaring, member.modifiers.access, target.token);
     if (value && member.modifiers.is_final) {
         parser_.error(target.token, "cannot assign to a final field");
     }
@@ -100,81 +89,43 @@ std::string Generator::field(const Expr& target, Opcode operation, const Expr* v
     } else {
         emit_symbol(target.token, operation, class_name(type) + "." + target.token.text);
     }
-    if (!value && result != "int") {
+    if (!value) {
         check_value(result, target.token);
     }
     return result;
 }
 
-std::vector<std::string> Generator::arguments(const std::vector<Expr>& operands, std::size_t first) {
-    std::vector<std::string> types;
+std::vector<TypeId> Generator::arguments(const std::vector<Expr>& operands, std::size_t first) {
+    std::vector<TypeId> types;
     for (std::size_t i = first; i < operands.size(); ++i) {
         types.push_back(generate(operands[i]));
     }
     return types;
 }
 
-Generator::Candidate Generator::select(const std::vector<Candidate>& candidates,
-                                       const std::vector<std::string>& actual, const Token& where) const {
-    const auto parameter = [&](const Function& function, std::size_t i) {
-        const auto& item = function.parameters[i];
-        return item.type;
-    };
-    const auto accepts = [&](const std::string& given, const std::string& expected) {
-        return given.empty() || expected.empty() || subtype(modules_, given, expected);
-    };
-    std::vector<Candidate> applicable;
-    const Candidate* inaccessible = nullptr;
-    for (const auto& candidate : candidates) {
-        if (candidate.function->parameters.size() != actual.size()) {
-            continue;
-        }
-        bool compatible = true;
-        for (std::size_t i = 0; i < actual.size(); ++i) {
-            compatible = compatible && accepts(actual[i], parameter(*candidate.function, i));
-        }
-        if (!compatible) {
-            continue;
-        }
-        if (can_access(*candidate.owner, candidate.function->modifiers.access)) {
-            applicable.push_back(candidate);
-        } else if (!inaccessible) {
-            inaccessible = &candidate;
-        }
+void Generator::check_arguments(const Function& function, const Token& where) {
+    if (!emitting_ || std::ranges::all_of(function.parameters, [](const auto& parameter) {
+            return parameter.type.is_any();
+        })) {
+        return;
     }
-    if (applicable.empty()) {
-        if (inaccessible) {
-            access(*inaccessible->owner, inaccessible->function->modifiers.access, where);
-        }
-        parser_.error(where, "no matching overload for '" + where.text + "'");
+    // All arguments have been evaluated. Temporaries preserve their order and
+    // ensure a later argument cannot invalidate an earlier checked reference.
+    std::vector<std::size_t> slots(function.parameters.size());
+    for (std::size_t i = slots.size(); i-- > 0;) {
+        slots[i] = scopes_.temporary(where);
+        emit(where, Opcode::Store, static_cast<Word>(slots[i]));
     }
-    for (const auto& candidate : applicable) {
-        bool best = true;
-        for (const auto& other : applicable) {
-            if (candidate.function == other.function) {
-                continue;
-            }
-            bool narrower = false;
-            for (std::size_t i = 0; i < actual.size(); ++i) {
-                const auto left = parameter(*candidate.function, i);
-                const auto right = parameter(*other.function, i);
-                if (actual[i].empty()) {
-                    best = best && (left.empty() || left == right);
-                } else {
-                    best = best && (right.empty() || (!left.empty() && subtype(modules_, left, right)));
-                }
-                narrower = narrower || left != right;
-            }
-            best = best && narrower;
-        }
-        if (best) {
-            return candidate;
-        }
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        emit(where, Opcode::Load, static_cast<Word>(slots[i]));
+        check_value(function.parameters[i].type, where);
     }
-    parser_.error(where, "ambiguous overload for '" + where.text + "'");
 }
 
 void Generator::constructor(const Class& type, const std::vector<Expr>& actual, const Token& where) {
+    if (!type.has_sl_api) {
+        parser_.error(where, "precompiled type has no SL constructor declaration");
+    }
     auto fallback = implicit_constructor(type);
     std::vector<Candidate> candidates;
     for (const auto& [key, function] : type.constructors) {
@@ -184,12 +135,13 @@ void Generator::constructor(const Class& type, const std::vector<Expr>& actual, 
         candidates.push_back({&type, &fallback});
     }
 
-    const auto selected = select(candidates, arguments(actual), where);
+    const auto selected = resolver_.select(candidates, arguments(actual), where);
+    if (modules_.at(type.module).precompiled) check_arguments(*selected.function, where);
     call_member(type, member_symbol(type, "ctor", signature(*selected.function)),
                 selected.function->parameters.size() + 1, where);
 }
 
-std::string Generator::generate(const Expr& expr) {
+TypeId Generator::generate(const Expr& expr) {
     const auto& token = expr.token;
     switch (expr.kind) {
         case ExprKind::Literal: {
@@ -200,6 +152,9 @@ std::string Generator::generate(const Expr& expr) {
             emit(token, Opcode::Push, *parse_word(text));
             return "int";
         }
+        case ExprKind::FaultConstant:
+            emit(token, Opcode::PushFault, *parse_fault_constant(token.text));
+            return "fault";
         case ExprKind::Name: {
             const auto& value = local(token);
             emit(token, Opcode::Load, static_cast<Word>(value.index));
@@ -261,7 +216,7 @@ std::string Generator::generate(const Expr& expr) {
             generate(expr.operands[0]);
             const bool cast = token.text == "as";
             if (cast) {
-                if (type.empty()) {
+                if (type.is_any()) {
                     parser_.error(target, "cast requires a concrete type");
                 }
                 check_value(type, token);
@@ -269,20 +224,22 @@ std::string Generator::generate(const Expr& expr) {
             }
             if (type == "int") {
                 emit(token, Opcode::IsInt);
+            } else if (type == "fault") {
+                emit(token, Opcode::IsFault);
             } else if (type == "array") {
                 emit(token, Opcode::IsArray);
-            } else if (type.ends_with("[]")) {
-                emit_symbol(token, Opcode::IsTypedArray, type.substr(0, type.size() - 2));
-            } else if (lookup_class(modules_, type)) {
-                emit_symbol(token, Opcode::Is, type);
+            } else if (type.is_typed_array()) {
+                emit_symbol(token, Opcode::IsTypedArray, type.element().spelling());
+            } else if (lookup_class(modules_, type.spelling())) {
+                emit_symbol(token, Opcode::Is, type.spelling());
             } else {
-                parser_.error(target, "type test requires int, a class, interface or array");
+                parser_.error(target, "type test requires int, fault, a class, interface or array");
             }
             return "int";
         }
         case ExprKind::New: {
             const auto concrete = value_type(modules_, module_, token.text, token, parser_, owner_);
-            const auto* type = lookup_class(modules_, concrete);
+            const auto* type = lookup_class(modules_, concrete.spelling());
             if (!type) {
                 parser_.error(token, "unknown or unexported class '" + token.text + "'");
             }
@@ -297,12 +254,12 @@ std::string Generator::generate(const Expr& expr) {
         case ExprKind::NewArray: {
             const auto element = value_type(modules_, module_, token.text, token, parser_, owner_);
             require_type("int", generate(expr.operands.front()), token);
-            if (element.empty()) {
+            if (element.is_any()) {
                 emit(token, Opcode::Alloc);
             } else {
-                emit_symbol(token, Opcode::AllocTypedArray, element);
+                emit_symbol(token, Opcode::AllocTypedArray, element.spelling());
             }
-            return element.empty() ? "array" : element + "[]";
+            return element.array_of();
         }
         case ExprKind::Call:
             return call(expr);
@@ -313,13 +270,13 @@ std::string Generator::generate(const Expr& expr) {
             require_type("array", array, token);
             require_type("int", generate(expr.operands[1]), token);
             emit(token, Opcode::Hload);
-            return array.ends_with("[]") ? array.substr(0, array.size() - 2) : "";
+            return array.is_typed_array() ? array.element() : TypeId{};
         }
     }
     throw std::logic_error("unhandled expression");
 }
 
-std::optional<std::string> Generator::builtin(const std::string& name, const Expr& expr) {
+std::optional<TypeId> Generator::builtin(const std::string& name, const Expr& expr) {
     const auto arity = expr.operands.size() - 1;
     if (name == "halt") {
         if (arity != 0) {
@@ -366,13 +323,16 @@ std::optional<std::string> Generator::builtin(const std::string& name, const Exp
         require_type("array", type, value.token);
         emit(expr.token, Opcode::Hlen);
     } else {
+        if (subtype(modules_, type, "int")) {
+            parser_.error(value.token, "free expects a reference or any");
+        }
         emit(expr.token, Opcode::Free);
         emit(expr.token, Opcode::Push, 0);
     }
     return "int";
 }
 
-std::string Generator::call_function(const Expr& expr, const Function& function,
+TypeId Generator::call_function(const Expr& expr, const Function& function,
                                      std::string target, bool external) {
     if (function.parameters.size() != expr.operands.size() - 1) {
         parser_.error(expr.token, "wrong number of arguments for '" + function.name.text + "'");
@@ -380,10 +340,8 @@ std::string Generator::call_function(const Expr& expr, const Function& function,
     for (std::size_t i = 0; i < function.parameters.size(); ++i) {
         const auto& param = function.parameters[i];
         require_type(param.type, generate(expr.operands[i + 1]), expr.operands[i + 1].token);
-        if (external) {
-            check_value(param.type, expr.operands[i + 1].token);
-        }
     }
+    if (external) check_arguments(function, expr.token);
     emit_symbol(expr.token, Opcode::Call, std::move(target));
     if (external) {
         check_value(function.result, expr.token);
@@ -391,7 +349,7 @@ std::string Generator::call_function(const Expr& expr, const Function& function,
     return function.result;
 }
 
-std::string Generator::call(const Expr& expr) {
+TypeId Generator::call(const Expr& expr) {
     const auto& callee = expr.operands.front();
     if (callee.kind == ExprKind::Name) {
         const auto& name = callee.token.text;
@@ -416,7 +374,7 @@ std::string Generator::call(const Expr& expr) {
         const auto qualified = receiver.token.text + "." + name;
         if (const auto external = module_.external_functions.find(qualified);
             external != module_.external_functions.end()) {
-            imports_.try_emplace(qualified, external->second.parameters.size());
+            if (emitting_) imports_.try_emplace(qualified, external->second.parameters.size());
             return call_function(expr, external->second, qualified, true);
         }
     }
@@ -428,8 +386,8 @@ std::string Generator::call(const Expr& expr) {
             parser_.error(callee.token, "module '" + imported.name + "' does not export '" + name + "'");
         }
         const auto qualified = imported.name + "." + name;
-        imports_.try_emplace(qualified, function->second.parameters.size());
-        return call_function(expr, function->second, qualified);
+        if (emitting_) imports_.try_emplace(qualified, function->second.parameters.size());
+        return call_function(expr, function->second, qualified, imported.precompiled);
     }
     const auto* static_type = static_owner(receiver);
     const auto& type = static_type ? *static_type : receiver_type(receiver, callee.token);
@@ -450,12 +408,17 @@ std::string Generator::call(const Expr& expr) {
             add_candidates(declaring->requirements);
         }
     }
-    const auto selected = select(candidates, arguments(expr.operands, 1), callee.token);
+    const auto selected = resolver_.select(candidates, arguments(expr.operands, 1), callee.token);
     const bool direct = static_type || selected.function->modifiers.access == Access::Private
                      || (receiver.kind == ExprKind::Name && receiver.token.text == "super");
     const auto key = signature(*selected.function);
     if (static_type) {
         touch_static(*selected.owner, callee.token);
+    }
+    // Dynamic dispatch can select handwritten SVM. Static initialization can
+    // also invalidate arguments, so check only after it has completed.
+    if (!direct || modules_.at(selected.owner->module).precompiled) {
+        check_arguments(*selected.function, callee.token);
     }
     if (direct) {
         if (selected.function->modifiers.is_abstract) {
@@ -466,6 +429,7 @@ std::string Generator::call(const Expr& expr) {
     } else {
         emit_symbol(callee.token, Opcode::Invoke, class_name(type) + ".m_" + key);
     }
+    check_value(selected.function->result, callee.token);
     return selected.function->result;
 }
 

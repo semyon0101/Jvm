@@ -94,7 +94,9 @@ bool member_name(std::string_view name) {
 }
 
 bool array_element_name(std::string_view name) {
+    std::size_t depth = 0;
     while (name.ends_with("[]")) {
+        if (++depth > maximum_type_depth) return false;
         name.remove_suffix(2);
     }
     return type_name(name);
@@ -112,6 +114,7 @@ void read_instruction(Reader& reader, ParsedFunction& function) {
     }
 
     Word operand = 0;
+    auto opcode = spec->opcode;
     if (spec->operand == Operand::None) {
         if (reader.tokens.size() != 1) {
             reader.error("'" + name + "' expects no operand");
@@ -158,6 +161,7 @@ void read_instruction(Reader& reader, ParsedFunction& function) {
                 reader.error("unknown fault constant '" + reader.tokens[1] + "'");
             }
             operand = *code;
+            opcode = Opcode::PushFault;
         } else {
             operand = reader.number(1);
         }
@@ -166,56 +170,10 @@ void read_instruction(Reader& reader, ParsedFunction& function) {
             reader.error("local index out of range: " + reader.tokens[1]);
         }
     }
-    function.body.code.push_back({spec->opcode, operand, reader.line});
-}
-
-bool is_branch(Opcode opcode) {
-    return opcode == Opcode::Jmp || opcode == Opcode::Jz || opcode == Opcode::Read;
-}
-
-void validate_body(Function& function, std::string_view module_source, std::size_t end_line) {
-    if (function.code.empty()) {
-        fail(module_source, end_line, "program has no instructions");
+    if (opcode == Opcode::PushFault && fault_name(operand).empty()) {
+        reader.error("invalid system fault code");
     }
-    std::optional<std::size_t> scope;
-    for (std::size_t pc = 0; pc < function.code.size(); ++pc) {
-        auto& instruction = function.code[pc];
-        instruction.scope = scope;
-        if (instruction.opcode == Opcode::Try) {
-            scope = pc;
-        } else if (instruction.opcode == Opcode::Endtry) {
-            if (!scope) {
-                fail(function.source, instruction.line, "endtry without a matching try");
-            }
-            scope = function.code[*scope].scope;
-        }
-    }
-    if (scope) {
-        fail(function.source, function.code[*scope].line, "try without a matching endtry");
-    }
-
-    for (const auto& instruction : function.code) {
-        if (!is_branch(instruction.opcode) && instruction.opcode != Opcode::Try) {
-            continue;
-        }
-        if (instruction.operand < 0 || std::cmp_greater_equal(instruction.operand, function.code.size())) {
-            fail(function.source, instruction.line, "jump target out of range: " + std::to_string(instruction.operand));
-        }
-        const auto target_scope = function.code[static_cast<std::size_t>(instruction.operand)].scope;
-        if (instruction.opcode == Opcode::Try) {
-            if (target_scope != instruction.scope) {
-                fail(function.source, instruction.line, "handler must target the enclosing scope");
-            }
-            continue;
-        }
-        auto enclosing = instruction.scope;
-        while (enclosing && enclosing != target_scope) {
-            enclosing = function.code[*enclosing].scope;
-        }
-        if (enclosing != target_scope) {
-            fail(function.source, instruction.line, "jump into a protected block");
-        }
-    }
+    function.body.code.push_back({opcode, operand, reader.line});
 }
 
 ParsedFunction read_function(Reader& reader, const Module& module, const std::string& debug_source) {
@@ -280,6 +238,15 @@ ParsedClass read_class(Reader& reader, const Module& module) {
                 reader.error("'end' expects no operand");
             }
             return type;
+        }
+        if (directive == ".display") {
+            if (reader.tokens.size() != 2 || !type.display_name.empty()) {
+                reader.error("expected one .display NAME in class");
+            }
+            const auto decoded = decode_source_path(reader.tokens[1]);
+            if (!decoded || decoded->empty()) reader.error("invalid class display name");
+            type.display_name = *decoded;
+            continue;
         }
         if (directive == "abstract") {
             if (reader.tokens.size() != 1 || type.abstract_type) {
@@ -356,6 +323,11 @@ Module read_module(const ModuleSource& source) {
             }
             debug_source = *decoded;
             has_source = true;
+        } else if (directive == ".slapi") {
+            if (reader.tokens.size() != 2) reader.error("expected one .slapi RECORD");
+            const auto decoded = decode_source_path(reader.tokens[1]);
+            if (!decoded || decoded->empty()) reader.error("invalid SL API record");
+            module.sl_api.push_back(*decoded);
         } else if (directive == "func") {
             module.functions.push_back(read_function(reader, module, debug_source));
         } else if (directive == "class" || directive == "interface") {

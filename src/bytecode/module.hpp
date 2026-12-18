@@ -41,6 +41,7 @@ struct ParsedClass {
     bool interface_type = false;
     bool abstract_type = false;
     std::vector<Declaration> interfaces;
+    std::string display_name = {};
 };
 
 struct Module {
@@ -54,6 +55,7 @@ struct Module {
     std::vector<Declaration> globals;
     std::vector<Declaration> exported_types;
     std::vector<Declaration> exported_globals;
+    std::vector<std::string> sl_api = {};
 };
 
 struct LinkedProgram {
@@ -66,8 +68,13 @@ struct LinkedProgram {
     std::size_t global_count;
 };
 
+bool identifier(std::string_view text);
 bool qualified(std::string_view text);
+bool type_name(std::string_view name);
+bool member_name(std::string_view name);
+bool array_element_name(std::string_view name);
 std::string qualified_name(const Module& module, const std::string& name);
+void validate_module(Module& module);
 void validate_body(Function& function, std::string_view module_source, std::size_t end_line);
 Module read_module(const ModuleSource& source);
 LinkedProgram link(std::vector<Module> modules);

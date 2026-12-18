@@ -1,9 +1,7 @@
 #include "generator.hpp"
-#include "format.hpp"
 #include "fault.hpp"
 
 #include <algorithm>
-#include <ostream>
 
 namespace svm::language::detail {
 namespace {
@@ -73,7 +71,7 @@ bool Generator::statement(const Statement& syntax) {
             } else {
                 emit(name, Opcode::Push, 0);
             }
-            const bool check_on_read = !initialized && !type.empty() && type != "int";
+            const bool check_on_read = !initialized && !type.is_any() && type != "int";
             const auto value = declare(name, std::move(type), check_on_read);
             emit(name, Opcode::Store, static_cast<Word>(value.index));
             break;
@@ -165,8 +163,8 @@ bool Generator::statement(const Statement& syntax) {
                 require_type("array", array, target.token);
                 require_type("int", generate(target.operands[1]), target.token);
                 const auto actual = generate(value);
-                if (array.ends_with("[]")) {
-                    require_type(array.substr(0, array.size() - 2), actual, value.token);
+                if (array.is_typed_array()) {
+                    require_type(array.element(), actual, value.token);
                 }
                 emit(target.token, Opcode::Hstore);
             } else {
@@ -174,10 +172,20 @@ bool Generator::statement(const Statement& syntax) {
             }
             break;
         }
-        case StatementKind::Expression:
+        case StatementKind::Expression: {
+            const auto& expr = expressions.front();
+            if (expr.kind == ExprKind::Call && expr.operands.front().kind == ExprKind::Name
+                && expr.operands.front().token.text == "halt" && !module_.functions.contains("halt")) {
+                if (expr.operands.size() != 1) {
+                    parser_.error(expr.token, "halt expects no arguments");
+                }
+                emit(expr.token, Opcode::Halt);
+                return true;
+            }
             generate(expressions.front());
             discard(first);
             break;
+        }
     }
     return false;
 }
@@ -185,13 +193,13 @@ bool Generator::statement(const Statement& syntax) {
 bool Generator::try_statement(const Statement& syntax) {
     const auto& token = syntax.token;
     const auto count = syntax.blocks.size() - 1;
-    std::vector<std::string> types;
+    std::vector<TypeId> types;
     for (std::size_t i = 1; i <= count; ++i) {
         const auto& clause = syntax.blocks[i];
-        auto type = clause.annotation.empty() ? std::string("int")
+        auto type = clause.annotation.empty() ? TypeId("int")
             : value_type(modules_, module_, clause.annotation, clause.name, parser_, owner_);
         for (const auto& earlier : types) {
-            if (earlier.empty() || subtype(modules_, type, earlier)) {
+            if (earlier.is_any() || subtype(modules_, type, earlier)) {
                 parser_.error(clause.name, "unreachable catch: an earlier handler covers this type");
             }
         }
@@ -203,7 +211,7 @@ bool Generator::try_statement(const Statement& syntax) {
     for (std::size_t i = count; i-- > 0;) {
         handlers[i] = emit(token, Opcode::Try);
         if (emitting_) {
-            references_.emplace(handlers[i], types[i].empty() ? "any" : types[i]);
+            code_[handlers[i]].symbol = types[i].spelling();
         }
     }
     const bool try_terminated = block(syntax.blocks.front());
@@ -301,14 +309,14 @@ void Generator::constructor_body() {
     emit(token, Opcode::Ret);
 }
 
-void Generator::write_field_initializer(std::ostream& output, const Class& type) {
+LoweredFunction Generator::lower_field_initializer(const Class& type) {
     initialize_fields(type, false);
     emit(type.name, Opcode::Push, 0);
     emit(type.name, Opcode::Ret);
-    write_code(output, member_symbol(type, "initialize_fields"));
+    return finish(member_symbol(type, "initialize_fields"));
 }
 
-void Generator::write_initializer(std::ostream& output, const Class& type) {
+LoweredFunction Generator::lower_initializer(const Class& type) {
     const auto& token = type.name;
     const auto state = member_symbol(type, "init_state");
     const auto error = member_symbol(type, "init_error");
@@ -324,13 +332,15 @@ void Generator::write_initializer(std::ostream& output, const Class& type) {
     emit(token, Opcode::Push, 0);
     emit(token, Opcode::Ret);
     patch_here(initialize);
+    const auto failed = emit(token, Opcode::Try);
     emit(token, Opcode::Push, 1);
     emit_symbol(token, Opcode::Gstore, state);
-    const auto failed = emit(token, Opcode::Try);
     if (const auto* base = base_of(modules_, type)) {
         touch_static(*base, token);
     }
     initialize_fields(type, true);
+    emit(token, Opcode::Push, 2); // initialized
+    emit_symbol(token, Opcode::Gstore, state);
     emit(token, Opcode::Endtry);
     emit(token, Opcode::Push, 0);
     emit(token, Opcode::Ret);
@@ -340,12 +350,12 @@ void Generator::write_initializer(std::ostream& output, const Class& type) {
     emit_symbol(token, Opcode::Gstore, state);
     emit_symbol(token, Opcode::Gload, error);
     emit(token, Opcode::Throw);
-    write_code(output, member_symbol(type, "initialize"));
+    return finish(member_symbol(type, "initialize"));
 }
 
 void Generator::check_parameters() {
     const auto check = [&](const Local& argument, const Token& where) {
-        if (!argument.type.empty()) {
+        if (!argument.type.is_any()) {
             emit(where, Opcode::Load, static_cast<Word>(argument.index));
             check_value(argument.type, where);
             emit(where, Opcode::Store, static_cast<Word>(argument.index));
@@ -360,62 +370,23 @@ void Generator::check_parameters() {
     }
 }
 
-void Generator::write(std::ostream& output, const std::string& name) {
+LoweredFunction Generator::lower(const std::string& name) {
     if (!function_.modifiers.is_abstract) {
         check_parameters();
     }
     if (function_.name.text == "constructor") {
         constructor_body();
     } else if (function_.modifiers.is_abstract) {
-        emit(function_.name, Opcode::Push, static_cast<Word>(FaultCode::InvalidType));
+        emit(function_.name, Opcode::PushFault, static_cast<Word>(FaultCode::InvalidType));
         emit(function_.name, Opcode::Throw);
     } else if (!block(*function_.syntax, false)) {
-        if (!function_.result.empty() && function_.result != "int") {
+        if (!function_.result.is_any() && function_.result != "int") {
             parser_.error(function_.name, "function returning a reference needs an explicit return or throw on every path");
         }
         emit(function_.name, Opcode::Push, 0);
         emit(function_.name, Opcode::Ret);
     }
-    write_code(output, name);
-}
-
-void Generator::write_code(std::ostream& output, const std::string& name) {
-    output << "func " << name << ' ' << arity_ << ' ' << scopes_.local_count() << '\n';
-    std::size_t source_line = 0;
-    for (std::size_t i = 0; i < code_.size(); ++i) {
-        const auto& instruction = code_[i];
-        const auto spec = std::ranges::find(bytecode::instructions, instruction.opcode,
-                                            &bytecode::InstructionSpec::opcode);
-        if (spec == std::end(bytecode::instructions)) {
-            throw std::logic_error("cannot emit unknown opcode");
-        }
-        if (instruction.line != source_line) {
-            output << "    .line " << instruction.line << '\n';
-            source_line = instruction.line;
-        }
-        output << "    " << spec->name;
-        switch (spec->operand) {
-        case bytecode::Operand::None:
-            break;
-        case bytecode::Operand::Value:
-        case bytecode::Operand::Local:
-        case bytecode::Operand::Target:
-            output << ' ' << instruction.operand;
-            if (instruction.opcode == Opcode::Try) {
-                if (const auto filter = references_.find(i); filter != references_.end()) {
-                    output << ' ' << filter->second;
-                }
-            }
-            break;
-        case bytecode::Operand::Symbol:
-        case bytecode::Operand::MemberName:
-        case bytecode::Operand::ArrayElement:
-            output << ' ' << references_.at(i);
-            break;
-        }
-        output << '\n';
-    }
-    output << "end\n\n";
+    return finish(name);
 }
 
 }  // namespace svm::language::detail

@@ -1,6 +1,7 @@
 #include "program.hpp"
 #include "frame.hpp"
 #include "heap.hpp"
+#include "exceptions.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -18,6 +19,9 @@ using namespace runtime;
 Word integer(Value value) {
     if (const auto* word = std::get_if<Word>(&value)) {
         return *word;
+    }
+    if (const auto* fault = std::get_if<FaultCode>(&value)) {
+        return static_cast<Word>(*fault);
     }
     throw Fault{FaultCode::InvalidType, "expected an integer"};
 }
@@ -70,38 +74,6 @@ void call(std::vector<Frame>& frames, const Function& target, const Site& site) 
     caller_operands.resize(caller_operands.size() - target.arity);
 }
 
-bool dispatch_exception(std::vector<Frame>& frames, const Heap& heap, Value exception) {
-    for (std::size_t i = frames.size(); i-- > 0;) {
-        auto& frame = frames[i];
-        for (std::size_t j = frame.handlers.size(); j-- > 0;) {
-            auto& handler = frame.handlers[j];
-            const auto filter = frame.function->code[handler.opener].exception_filter;
-            if (!heap.matches_exception(exception, filter)) {
-                continue;
-            }
-            // The snapshot reserves space for the exception when the handler is installed.
-            // Unwinding and delivering the exception therefore require no allocation.
-            frame.pc = handler.target;
-            frame.operands = std::move(handler.operands);
-            frame.handlers.erase(frame.handlers.begin() + static_cast<std::ptrdiff_t>(j), frame.handlers.end());
-            frames.erase(frames.begin() + static_cast<std::ptrdiff_t>(i + 1), frames.end());
-            frame.operands.emplace_back(exception);
-            return true;
-        }
-    }
-    return false;
-}
-
-[[noreturn]] void uncaught(const std::vector<Frame>& frames, const Heap& heap, Value exception,
-                           const Site& site) {
-    std::string message = "uncaught exception: " + heap.describe_exception(exception);
-    for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame) {
-        const auto& function = *frame->function;
-        message += "\n  at " + function.name + " ("
-            + location(function.source, function.code[frame->pc - 1].line) + ")";
-    }
-    site.error(message);
-}
 
 }  // namespace
 
@@ -154,6 +126,9 @@ int run(const Program& program, std::istream& input, std::ostream& output,
             switch (instruction.opcode) {
                 case Opcode::Push:
                     frame.operands.emplace_back(instruction.operand);
+                    break;
+                case Opcode::PushFault:
+                    frame.operands.emplace_back(static_cast<FaultCode>(instruction.operand));
                     break;
                 case Opcode::Load:
                     frame.operands.push_back(frame.locals[index()]);
@@ -286,8 +261,19 @@ int run(const Program& program, std::istream& input, std::ostream& output,
                     break;
                 }
                 case Opcode::IsInt:
-                    frame.operands.emplace_back(Word{std::holds_alternative<Word>(pop())});
+                    frame.operands.emplace_back(Word{is_integer(pop())});
                     break;
+                case Opcode::IsFault:
+                    frame.operands.emplace_back(Word{std::holds_alternative<FaultCode>(pop())});
+                    break;
+                case Opcode::CheckFault: {
+                    const auto value = pop();
+                    if (!std::holds_alternative<FaultCode>(value)) {
+                        throw Fault{FaultCode::InvalidType, "expected a system fault"};
+                    }
+                    frame.operands.push_back(value);
+                    break;
+                }
                 case Opcode::CheckInt: {
                     const auto value = pop();
                     integer(value);
@@ -362,12 +348,12 @@ int run(const Program& program, std::istream& input, std::ostream& output,
                 }
             }
         } catch (const Fault& fault) {
-            const Value exception = static_cast<Word>(fault.code);
+            const Value exception = fault.code;
             if (!dispatch_exception(frames, heap, exception)) {
-                site.error(fault.message);
+                uncaught(frames, heap, exception, site, fault.message);
             }
         } catch (const std::bad_alloc&) {
-            const Value exception = static_cast<Word>(FaultCode::Allocation);
+            const Value exception = FaultCode::Allocation;
             if (!dispatch_exception(frames, heap, exception)) {
                 // Avoid building an allocating stack trace when host memory is exhausted.
                 throw;

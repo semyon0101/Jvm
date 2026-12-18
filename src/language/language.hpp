@@ -1,5 +1,6 @@
 #pragma once
 
+#include "type_id.hpp"
 #include <cstddef>
 #include <filesystem>
 #include <map>
@@ -26,7 +27,7 @@ struct Statement;
 
 struct Parameter {
     Token name;
-    std::string type;
+    TypeId type;
 };
 
 enum class Access { Public, Protected, Private };
@@ -41,11 +42,12 @@ struct MemberModifiers {
 struct Function {
     Token name;
     std::vector<Parameter> parameters;
-    std::string result;
+    TypeId result;
     std::optional<std::size_t> body;
     bool exported = false;
     MemberModifiers modifiers;
     std::shared_ptr<const Statement> syntax = {};
+    bool explicit_result = false;
 };
 
 struct Field {
@@ -74,6 +76,7 @@ struct Class {
     std::string template_name;
     bool types_resolved = false;
     std::map<std::string, Function> requirements = {};
+    bool has_sl_api = true;
 };
 
 struct Module {
@@ -85,6 +88,7 @@ struct Module {
     std::map<std::string, Class> classes;
     std::map<std::pair<std::string, std::vector<std::string>>, std::string> specializations;
     std::map<std::string, Function> external_functions;
+    bool precompiled = false;
 };
 
 using Modules = std::map<std::string, Module>;

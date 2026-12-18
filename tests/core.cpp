@@ -43,7 +43,7 @@ TEST_CASE("CLI executes a second program from a file", "[cli]") {
 
 TEST_CASE("CLI reports invalid integer input with file and line", "[cli]") {
     check_cli("examples/sum.svm", "5x\n", 1, "",
-              "examples/sum.svm:5: invalid integer input: '5x'\n");
+              "examples/sum.svm:5: uncaught exception: Fault.Input (-5): invalid integer input: '5x'\n  at sum.main (examples/sum.svm:5)\n");
 }
 
 TEST_CASE("CLI follows the EOF branch for empty input", "[cli]") {
@@ -146,7 +146,7 @@ TEST_CASE("VM reports division by zero", "[vm]") {
     const auto program = load("svm 1\nmodule app\nfunc main 0 0\npush 1\npush 0\ndiv\nhalt\nend\n");
     std::istringstream in;
     std::ostringstream out;
-    CHECK_THROWS_WITH(svm::run(program, in, out), "6: division by zero");
+    CHECK_THROWS_WITH(svm::run(program, in, out), "6: uncaught exception: Fault.DivisionByZero (-1): division by zero\n  at app.main (6)");
     CHECK(out.str().empty());
 }
 

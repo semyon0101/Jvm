@@ -2,10 +2,11 @@
 #include "statement.hpp"
 #include "semantic.hpp"
 #include "emitter.hpp"
+#include "external_api.hpp"
+#include "module.hpp"
 
 #include <fstream>
 #include <random>
-#include <tuple>
 
 namespace svm {
 
@@ -15,10 +16,10 @@ namespace {
 
 class TemporaryDirectory {
 public:
-    TemporaryDirectory() {
+    explicit TemporaryDirectory(const std::filesystem::path& parent = std::filesystem::temp_directory_path()) {
         std::random_device random;
         for (int attempt = 0; attempt < 32; ++attempt) {
-            auto candidate = std::filesystem::temp_directory_path() /
+            auto candidate = parent /
                 ("svmc-" + std::to_string(random()) + "-" + std::to_string(random()));
             if (std::filesystem::create_directory(candidate)) {
                 path_ = std::move(candidate);
@@ -30,23 +31,33 @@ public:
 
     ~TemporaryDirectory() {
         std::error_code error;
-        std::filesystem::remove_all(path_, error);
+        if (!preserved_) std::filesystem::remove_all(path_, error);
     }
 
     TemporaryDirectory(const TemporaryDirectory&) = delete;
     TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;
     const std::filesystem::path& path() const { return path_; }
+    void preserve() { preserved_ = true; }
 
 private:
     std::filesystem::path path_;
+    bool preserved_ = false;
 };
 
 std::vector<std::filesystem::path> generate_files(const std::filesystem::path& entry,
-                                                  const std::filesystem::path& directory, bool require_main) {
+                                                  const std::filesystem::path& directory, bool require_main,
+                                                  std::span<const char* const> external_modules) {
     auto first = read_module(entry);
     const auto entry_name = first.name;
     Modules modules;
     modules.emplace(entry_name, std::move(first));
+    for (const auto* path : external_modules) {
+        auto module = read_external_api(path);
+        const auto name = module.name;
+        if (!modules.emplace(name, std::move(module)).second) {
+            throw std::runtime_error(std::string(path) + ": duplicate module '" + name + "'");
+        }
+    }
     std::vector<std::string> pending{entry_name};
     for (std::size_t index = 0; index < pending.size(); ++index) {
         const auto& module = modules.at(pending[index]);
@@ -63,6 +74,7 @@ std::vector<std::filesystem::path> generate_files(const std::filesystem::path& e
         }
     }
     parse_bodies(modules);
+    validate_external_api(modules, false);
     validate(modules);
     if (require_main) {
         const auto& entry_module = modules.at(entry_name);
@@ -74,49 +86,49 @@ std::vector<std::filesystem::path> generate_files(const std::filesystem::path& e
             Parser(entry_module).error(entry_function->second.name, "main must take no arguments");
         }
         const auto& return_type = entry_function->second.result;
-        if (!return_type.empty() && return_type != "int") {
+        if (!return_type.is_any() && return_type != "int") {
             Parser(entry_module).error(entry_function->second.name, "main must return an integer exit code");
         }
     }
 
-    using ModuleState = std::tuple<std::size_t, std::size_t, std::size_t>;
-    std::vector<std::optional<ModuleState>> generated(pending.size());
-    std::vector<std::filesystem::path> compiled;
-    for (const auto& name : pending) {
-        compiled.push_back(directory / (name + ".svm"));
-    }
-    // A specialization can add a class or expose an implementation in another module.
-    // These sets only grow, so a module needs regeneration when its own state changes.
+    std::vector<std::optional<std::size_t>> generated(pending.size());
+    std::vector<detail::LoweredModule> lowered(pending.size());
+    // Lowering can discover new generic specializations in any source module.
+    // The class sets grow monotonically, so only changed modules are lowered again.
     for (;;) {
-        const auto linked = linked_types(modules);
-        const auto visible = exported_implementations(modules, linked);
         bool changed = false;
         for (std::size_t i = 0; i < pending.size(); ++i) {
             const auto& module = modules.at(pending[i]);
-            std::size_t linked_count = 0;
-            std::size_t visible_count = 0;
-            for (const auto& [name, type] : module.classes) {
-                linked_count += linked.contains(&type);
-                visible_count += visible.contains(&type);
-            }
-            const ModuleState state{module.classes.size(), linked_count, visible_count};
+            const auto state = module.classes.size();
             if (generated[i] != state) {
-                std::ofstream output(compiled[i], std::ios::binary | std::ios::trunc);
-                if (!output) {
-                    throw std::runtime_error(compiled[i].string() + ": cannot create compiled module");
-                }
-                emit_module(output, module, modules, visible, linked);
-                output.close();
-                if (!output) {
-                    throw std::runtime_error(compiled[i].string() + ": cannot write compiled module");
-                }
+                lowered[i] = lower_module(module, modules);
                 generated[i] = state;
                 changed = true;
             }
         }
-        if (!changed) {
-            break;
-        }
+        if (!changed) break;
+    }
+    validate_external_api(modules, true);
+    const auto linked = linked_types(modules);
+    const auto visible = exported_implementations(modules, linked);
+    std::vector<std::filesystem::path> compiled;
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+        const auto& module = modules.at(pending[i]);
+        const auto path = directory / (pending[i] + ".svm");
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        if (!output) throw std::runtime_error(path.string() + ": cannot create compiled module");
+        emit_module(output, module, modules, lowered[i], visible, linked);
+        output.close();
+        if (!output) throw std::runtime_error(path.string() + ": cannot write compiled module");
+        compiled.push_back(path);
+    }
+    // Compile-only mode still verifies the actual serialized modules. Imports
+    // may remain unresolved until the caller supplies the other modules.
+    for (const auto& file : compiled) {
+        std::ifstream input(file);
+        if (!input) throw std::runtime_error(file.string() + ": cannot reopen compiled module");
+        auto module = bytecode::read_module({file.string(), input});
+        bytecode::validate_module(module);
     }
     return compiled;
 }
@@ -124,15 +136,59 @@ std::vector<std::filesystem::path> generate_files(const std::filesystem::path& e
 }  // namespace
 
 std::vector<std::filesystem::path> compile_source_files(const std::filesystem::path& entry,
-                                                       const std::filesystem::path& directory) {
+                                                       const std::filesystem::path& directory, std::span<const char* const> external_modules) {
     TemporaryDirectory staging;
-    const auto files = generate_files(entry, staging.path(), false);
+    const auto files = generate_files(entry, staging.path(), false, external_modules);
     std::filesystem::create_directories(directory);
+    TemporaryDirectory transaction(directory);
+    struct Output {
+        std::filesystem::path destination;
+        std::filesystem::path staged;
+        std::filesystem::path backup;
+        bool backed_up = false;
+        bool installed = false;
+    };
+    std::vector<Output> outputs;
     std::vector<std::filesystem::path> result;
     for (const auto& file : files) {
         const auto destination = directory / file.filename();
-        std::filesystem::copy_file(file, destination, std::filesystem::copy_options::overwrite_existing);
+        const auto status = std::filesystem::symlink_status(destination);
+        if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status)) {
+            throw std::runtime_error(destination.string() + ": output must be a regular file");
+        }
+        const auto staged = transaction.path() / file.filename();
+        const auto backup = transaction.path() / (file.filename().string() + ".previous");
+        std::filesystem::copy_file(file, staged);
+        outputs.push_back({destination, staged, backup});
         result.push_back(destination);
+    }
+    try {
+        for (auto& output : outputs) {
+            if (std::filesystem::exists(output.destination)) {
+                std::filesystem::rename(output.destination, output.backup);
+                output.backed_up = true;
+            }
+            std::filesystem::rename(output.staged, output.destination);
+            output.installed = true;
+        }
+    } catch (...) {
+        bool rollback_failed = false;
+        for (auto it = outputs.rbegin(); it != outputs.rend(); ++it) {
+            std::error_code error;
+            if (it->installed) {
+                std::filesystem::remove(it->destination, error);
+                rollback_failed = rollback_failed || bool(error);
+            }
+            if (it->backed_up) {
+                std::filesystem::rename(it->backup, it->destination, error);
+                rollback_failed = rollback_failed || bool(error);
+            }
+        }
+        if (rollback_failed) {
+            transaction.preserve();
+            throw std::runtime_error("output rollback failed; recover previous files from " + transaction.path().string());
+        }
+        throw;
     }
     return result;
 }
@@ -140,7 +196,7 @@ std::vector<std::filesystem::path> compile_source_files(const std::filesystem::p
 Program compile_source_file(const std::filesystem::path& entry,
                             std::span<const char* const> external_modules) {
     TemporaryDirectory staging;
-    const auto files = generate_files(entry, staging.path(), true);
+    const auto files = generate_files(entry, staging.path(), true, external_modules);
     std::vector<std::string> paths;
     paths.reserve(files.size());
     for (const auto& file : files) {

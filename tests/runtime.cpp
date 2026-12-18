@@ -124,7 +124,7 @@ push 0
 hload
 halt
 end
-)", out), "14: invalid or freed heap reference");
+)", out), "14: uncaught exception: Fault.InvalidReference (-3): invalid or freed heap reference\n  at app.main (14)");
 }
 
 TEST_CASE("Heap cells start at zero and accesses are bounds checked", "[runtime]") {
@@ -144,7 +144,7 @@ push 1
 hload
 halt
 end
-)", out), "13: heap index out of range: 1");
+)", out), "13: uncaught exception: Fault.HeapIndex (-2): heap index out of range: 1\n  at app.main (13)");
     CHECK(out.str() == "0\n");
 }
 
@@ -268,7 +268,7 @@ end
 TEST_CASE("An integer cannot be used as a heap reference", "[runtime]") {
     std::ostringstream out;
     CHECK_THROWS_WITH(run_source("svm 1\nmodule app\nfunc main 0 0\npush 1\nfree\nhalt\nend\n", out),
-                      "5: expected a heap reference");
+                      "5: uncaught exception: Fault.InvalidType (-4): expected a heap reference\n  at app.main (5)");
 }
 
 TEST_CASE("Endtry removes the current handler", "[runtime]") {

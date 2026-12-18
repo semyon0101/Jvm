@@ -9,14 +9,16 @@ Heap::Heap(std::span<const Class> classes, std::span<const ArrayElement> element
     : classes_(classes), elements_(elements) {}
 
 void Heap::collect(std::span<const Value> globals, std::span<const Frame> frames, HeapStatistics* statistics) {
-    std::vector<HeapBlock*> pending;
-    pending.reserve(blocks_.size());
+    // Blocks form the worklist themselves, so collection can run even when
+    // host allocations fail. No blocks are inserted or erased during marking.
+    HeapBlock* pending = nullptr;
     const auto mark = [&](const Value& value) {
         if (const auto* reference = std::get_if<Reference>(&value)) {
             const auto block = blocks_.find(reference->id);
             if (block != blocks_.end() && !block->second.marked) {
                 block->second.marked = true;
-                pending.push_back(&block->second);
+                block->second.mark_next = pending;
+                pending = &block->second;
             }
         }
     };
@@ -30,9 +32,10 @@ void Heap::collect(std::span<const Value> globals, std::span<const Frame> frames
             std::ranges::for_each(handler.operands, mark);
         }
     }
-    while (!pending.empty()) {
-        const auto* block = pending.back();
-        pending.pop_back();
+    while (pending) {
+        auto* block = pending;
+        pending = block->mark_next;
+        block->mark_next = nullptr;
         for (const auto& value : block->cells) {
             mark(value);
         }
@@ -125,7 +128,8 @@ bool Heap::matches_exception(Value value, ExceptionFilter filter) const {
     }
     const auto* ref = std::get_if<Reference>(&value);
     if (!ref) {
-        return filter.kind == ExceptionKind::Integer;
+        return filter.kind == ExceptionKind::Integer
+            || (filter.kind == ExceptionKind::Fault && std::holds_alternative<FaultCode>(value));
     }
     const auto found = blocks_.find(ref->id);
     if (found == blocks_.end()) {
@@ -140,26 +144,20 @@ bool Heap::matches_exception(Value value, ExceptionFilter filter) const {
     }
 }
 
-std::string Heap::describe_exception(Value value) const {
-    if (const auto* integer = std::get_if<Word>(&value)) {
-        auto description = std::to_string(*integer);
-        const auto name = fault_name(*integer);
-        if (!name.empty()) {
-            description += " (";
-            description += name;
-            description += ')';
-        }
-        return description;
-    }
-    const auto id = std::get<Reference>(value).id;
+std::optional<std::string> Heap::reference_type(Reference reference) const {
+    const auto id = reference.id;
     const auto found = blocks_.find(id);
     if (found == blocks_.end()) {
-        return "invalid reference #" + std::to_string(id);
+        return std::nullopt;
     }
     const auto& storage = found->second;
+    const auto class_display = [&](std::size_t id) -> const std::string& {
+        const auto& type = classes_[id];
+        return type.display_name.empty() ? type.name : type.display_name;
+    };
     std::string type;
     if (storage.class_id) {
-        type = classes_[*storage.class_id].name;
+        type = class_display(*storage.class_id);
     } else if (storage.element_type) {
         auto element = elements_[*storage.element_type];
         std::size_t dimensions = 1;
@@ -169,7 +167,8 @@ std::string Heap::describe_exception(Value value) const {
         }
         switch (element.kind) {
             case ElementKind::Integer: type = "int"; break;
-            case ElementKind::Object: type = classes_[element.index].name; break;
+            case ElementKind::Fault: type = "fault"; break;
+            case ElementKind::Object: type = class_display(element.index); break;
             case ElementKind::Array: type = "array"; break;
             case ElementKind::TypedArray: break;
         }
@@ -179,7 +178,7 @@ std::string Heap::describe_exception(Value value) const {
     } else {
         type = "array";
     }
-    return type + " (reference #" + std::to_string(id) + ")";
+    return type;
 }
 
 Value& Heap::field(Value value, const FieldRef& ref) {
@@ -210,8 +209,13 @@ void Heap::check_element(Value value, std::optional<std::size_t> type) {
     const auto& element = elements_[*type];
     switch (element.kind) {
         case ElementKind::Integer:
-            if (!std::holds_alternative<Word>(value)) {
+            if (!is_integer(value)) {
                 throw Fault{FaultCode::InvalidType, "array element must be an integer"};
+            }
+            break;
+        case ElementKind::Fault:
+            if (!std::holds_alternative<FaultCode>(value)) {
+                throw Fault{FaultCode::InvalidType, "array element must be a system fault"};
             }
             break;
         case ElementKind::Object:

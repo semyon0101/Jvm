@@ -4,7 +4,7 @@
 
 namespace svm::language {
 
-enum class ExprKind { Literal, Name, Unary, Binary, TypeCheck, New, NewArray, Call, Member, Index };
+enum class ExprKind { Literal, FaultConstant, Name, Unary, Binary, TypeCheck, New, NewArray, Call, Member, Index };
 
 struct Expr {
     ExprKind kind;

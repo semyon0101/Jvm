@@ -19,6 +19,7 @@ const Member* find_member(const Modules& modules, const Class& type,
 
 void validate(Modules& modules) {
     for (const auto& [module_name, module] : modules) {
+        if (module.precompiled) continue;
         const Parser parser(module);
         for (const auto& [name, type] : module.classes) {
             if (is_template(type)) {
@@ -38,8 +39,16 @@ void validate(Modules& modules) {
     for (const auto& [module_name, module] : modules) {
         const Parser parser(module);
         for (const auto& [target, function] : module.external_functions) {
-            if (modules.contains(target.substr(0, target.find('.')))) {
+            const auto imported = modules.find(target.substr(0, target.find('.')));
+            if (imported != modules.end() && !imported->second.precompiled) {
                 parser.error(function.name, "external declaration refers to a source module; use import");
+            }
+            if (imported != modules.end()) {
+                const auto declaration = imported->second.functions.find(function.name.text);
+                if (declaration != imported->second.functions.end() && (signature(declaration->second) != signature(function)
+                    || declaration->second.result != function.result)) {
+                    parser.error(function.name, "external declaration disagrees with precompiled SL signature");
+                }
             }
             const auto [existing, inserted] = external_signatures.emplace(target, &function);
             if (!inserted && (signature(*existing->second) != signature(function)
@@ -56,6 +65,7 @@ void validate(Modules& modules) {
                 continue;
             }
             all.emplace(class_name(type), &type);
+            if (module.precompiled) continue;
             if (!type.base.empty()) {
                 const auto* base = visible_class(modules, module, type.base);
                 if (!base || is_template(*base)) {
@@ -118,10 +128,11 @@ void validate(Modules& modules) {
     }
 
     const auto compatible_result = [&](const Function& actual, const Function& expected) {
-        return expected.result.empty() || subtype(modules, actual.result, expected.result);
+        return expected.result.is_any() || subtype(modules, actual.result, expected.result);
     };
     for (auto* type : hierarchy) {
         const auto& module = modules.at(type->module);
+        if (module.precompiled) continue;
         const Parser parser(module);
         std::map<std::string, std::vector<const Function*>> contracts;
         std::map<std::string, std::string> contract_names;

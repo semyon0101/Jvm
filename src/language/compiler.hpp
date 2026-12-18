@@ -8,7 +8,8 @@
 namespace svm {
 
 std::vector<std::filesystem::path> compile_source_files(const std::filesystem::path& entry,
-                                                       const std::filesystem::path& directory);
+                                                       const std::filesystem::path& directory,
+                                                       std::span<const char* const> external_modules = {});
 Program compile_source_file(const std::filesystem::path& entry,
                             std::span<const char* const> external_modules = {});
 

@@ -138,7 +138,7 @@ TEST_CASE("Compiler and runtime report positions in the original source", "[comp
 
     sources.write("entry.sl", "fn main() {\n    let x = 1;\n    print(x / 0);\n}\n");
     CHECK_THROWS_WITH(svm::run_source_file(entry, input, output),
-                      Catch::Matchers::ContainsSubstring("entry.sl:3: division by zero"));
+                      Catch::Matchers::ContainsSubstring("entry.sl:3: uncaught exception: Fault.DivisionByZero (-1): division by zero"));
 }
 
 TEST_CASE("Logical operators check only evaluated any operands", "[compiler][logic]") {

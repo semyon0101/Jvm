@@ -1,5 +1,6 @@
 #include "module.hpp"
 #include "liveness.hpp"
+#include "class_linker.hpp"
 
 #include <algorithm>
 #include <map>
@@ -13,143 +14,7 @@ struct ExportedFunction {
     std::size_t arity;
 };
 
-struct MemberIndex {
-    std::size_t target;
-    std::optional<std::size_t> reference;
-};
-
-struct ClassIndex {
-    std::size_t id;
-    std::map<std::string, MemberIndex> fields;
-    std::map<std::string, MemberIndex> methods;
-};
-
-struct ClassDeclaration {
-    const Module& module;
-    const ParsedClass& parsed;
-};
-
-void build_class_layouts(std::vector<Class>& classes, const std::vector<ClassDeclaration>& declarations,
-                         std::map<std::string, ClassIndex>& indices, const std::vector<Function>& functions,
-                         const std::set<std::string>& exported_types) {
-    for (std::size_t id = 0; id < classes.size(); ++id) {
-        const auto& [module, parsed] = declarations[id];
-        if (parsed.base) {
-            const auto base = indices.find(*parsed.base);
-            if (base == indices.end()
-                || (declarations[base->second.id].module.name != module.name && !exported_types.contains(*parsed.base))) {
-                fail(module.source, parsed.line, "undefined base class '" + *parsed.base + "'");
-            }
-            if (classes[id].interface_type || classes[base->second.id].interface_type) {
-                fail(module.source, parsed.line, "extends requires two classes");
-            }
-            classes[id].base = base->second.id;
-        }
-        for (const auto& interface : parsed.interfaces) {
-            const auto target = indices.find(interface.name);
-            if (target == indices.end() || !classes[target->second.id].interface_type
-                || (declarations[target->second.id].module.name != module.name && !exported_types.contains(interface.name))) {
-                fail(module.source, interface.line, "undefined interface '" + interface.name + "'");
-            }
-            classes[id].interfaces.push_back(target->second.id);
-        }
-    }
-
-    enum class State { Unvisited, Visiting, Complete };
-    std::vector<State> states(classes.size(), State::Unvisited);
-    std::vector<std::size_t> pending;
-    for (std::size_t id = 0; id < classes.size(); ++id) {
-        for (auto next = std::optional{id}; next && states[*next] != State::Complete; next = classes[*next].base) {
-            if (states[*next] == State::Visiting) {
-                const auto& [module, parsed] = declarations[*next];
-                fail(module.source, parsed.line, "inheritance cycle involving '" + classes[*next].name + "'");
-            }
-            states[*next] = State::Visiting;
-            pending.push_back(*next);
-        }
-
-        while (!pending.empty()) {
-            const auto current = pending.back();
-            auto& type = classes[current];
-            const auto& [module, parsed] = declarations[current];
-            auto& members = indices.at(type.name);
-            auto own_methods = std::exchange(type.methods, {});
-            if (type.base) {
-                const auto& base = classes[*type.base];
-                const auto& inherited = indices.at(base.name);
-                type.fields = base.fields;
-                type.methods = base.methods;
-                members.fields = inherited.fields;
-                members.methods = inherited.methods;
-            }
-
-            for (const auto& [field, line] : parsed.fields) {
-                if (!members.fields.emplace(field.name, MemberIndex{type.fields.size(), {}}).second) {
-                    fail(module.source, line, "field '" + field.name + "' already exists in a base class");
-                }
-                type.fields.push_back(field);
-            }
-            for (std::size_t i = 0; i < own_methods.size(); ++i) {
-                auto& method = own_methods[i];
-                const auto [slot, inserted] =
-                    members.methods.try_emplace(method.name, MemberIndex{type.methods.size(), {}});
-                if (inserted) {
-                    type.methods.push_back(std::move(method));
-                    continue;
-                }
-                auto& inherited = type.methods[slot->second.target];
-                if (functions[inherited.function_index].arity != functions[method.function_index].arity) {
-                    fail(module.source, parsed.methods[i].line,
-                         "argument count mismatch for override '" + type.name + "." + method.name + "'");
-                }
-                inherited = std::move(method);
-            }
-
-            states[current] = State::Complete;
-            pending.pop_back();
-        }
-    }
-}
-
-void validate_concrete_classes(const std::vector<Class>& classes, const std::vector<ClassDeclaration>& declarations,
-                               const std::map<std::string, ClassIndex>& indices,
-                               const std::vector<Function>& functions) {
-    for (std::size_t id = 0; id < classes.size(); ++id) {
-        const auto& type = classes[id];
-        if (type.abstract_type) {
-            continue;
-        }
-        const auto& [module, parsed] = declarations[id];
-        for (const auto& method : type.methods) {
-            if (method.is_abstract) {
-                fail(module.source, parsed.line, "concrete class '" + type.name
-                     + "' has an abstract method '" + method.name + "'");
-            }
-        }
-
-        const auto& method_indices = indices.at(type.name).methods;
-        std::set<std::size_t> checked;
-        for (auto current = std::optional{id}; current; current = classes[*current].base) {
-            for (const auto interface : classes[*current].interfaces) {
-                if (!checked.insert(interface).second) {
-                    continue;
-                }
-                for (const auto& contract : classes[interface].methods) {
-                    const auto method = method_indices.find(contract.name);
-                    if (method == method_indices.end()
-                        || functions[type.methods[method->second.target].function_index].arity
-                            != functions[contract.function_index].arity) {
-                        fail(module.source, parsed.line, "class '" + type.name
-                             + "' has no compatible implementation of '"
-                             + classes[interface].name + "." + contract.name + "'");
-                    }
-                }
-            }
-        }
-    }
-}
-
-std::size_t link_array_element(const Module& module, const Instruction& instruction, std::string spelling,
+std::size_t link_array_element(const Module& module, std::string_view source, const Instruction& instruction, std::string spelling,
                                const std::map<std::string, ClassIndex>& classes, FunctionIndex& indices,
                                std::vector<ArrayElement>& elements, const std::set<std::string>& exported_types) {
     std::size_t dimensions = 0;
@@ -159,7 +24,9 @@ std::size_t link_array_element(const Module& module, const Instruction& instruct
     }
 
     ArrayElement base{ElementKind::Integer};
-    if (spelling == "array") {
+    if (spelling == "fault") {
+        base.kind = ElementKind::Fault;
+    } else if (spelling == "array") {
         base.kind = ElementKind::Array;
     } else if (spelling != "int") {
         spelling = qualified_name(module, spelling);
@@ -167,7 +34,7 @@ std::size_t link_array_element(const Module& module, const Instruction& instruct
         if (element_class == classes.end()
             || (instruction.opcode == Opcode::AllocTypedArray && !spelling.starts_with(module.name + ".")
                 && !exported_types.contains(spelling))) {
-            fail(module.source, instruction.line, "undefined or unexported array element type '" + spelling + "'");
+            fail(source, instruction.line, "undefined or unexported array element type '" + spelling + "'");
         }
         base = {ElementKind::Object, element_class->second.id};
     }
@@ -210,11 +77,9 @@ LinkedProgram link(std::vector<Module> modules) {
         if (!module_names.insert(module.name).second) {
             fail(module.source, module.name_line, "duplicate module '" + module.name + "'");
         }
+        validate_module(module);
         FunctionIndex locals;
         for (auto& function : module.functions) {
-            // Recompute protected regions even when modules are supplied through
-            // the structured linking API. Root analysis depends on this information.
-            validate_body(function.body, module.source, function.body.line);
             const auto& qualified_name = function.body.name;
             const auto name = qualified_name.substr(module.name.size() + 1);
             if (!locals.emplace(name, functions.size()).second) {
@@ -223,7 +88,7 @@ LinkedProgram link(std::vector<Module> modules) {
             functions.push_back(std::move(function.body));
         }
         for (const auto& parsed : module.classes) {
-            Class type{parsed.name, std::nullopt, {}, {}, parsed.interface_type, parsed.abstract_type, {}};
+            Class type{parsed.name, std::nullopt, {}, {}, parsed.interface_type, parsed.abstract_type, {}, parsed.display_name};
             for (const auto& method : parsed.methods) {
                 const auto target = locals.find(method.function);
                 if (target == locals.end()) {
@@ -285,13 +150,25 @@ LinkedProgram link(std::vector<Module> modules) {
     for (std::size_t module_id = 0; module_id < modules.size(); ++module_id) {
         const auto& module = modules[module_id];
         FunctionIndex imports;
+        const auto import_error = [&](const Declaration& symbol, std::string message) {
+            for (std::size_t f = 0; f < module.functions.size(); ++f) {
+                const auto& body = functions[index + f];
+                for (const auto& ref : module.functions[f].references) {
+                    if (ref.symbol == symbol.name && body.code[ref.instruction].opcode == Opcode::Call
+                        && body.source != module.source) {
+                        fail(body.source, body.code[ref.instruction].line, message);
+                    }
+                }
+            }
+            fail(module.source, symbol.line, message);
+        };
         for (const auto& symbol : module.imports) {
             const auto exported = exports.find(symbol.name);
             if (exported == exports.end()) {
-                fail(module.source, symbol.line, "unresolved import '" + symbol.name + "'");
+                import_error(symbol, "unresolved import '" + symbol.name + "'");
             }
             if (exported->second.arity != symbol.arity) {
-                fail(module.source, symbol.line, "argument count mismatch for import '" + symbol.name + "'");
+                import_error(symbol, "argument count mismatch for import '" + symbol.name + "'");
             }
             if (!imports.emplace(symbol.name, exported->second.index).second) {
                 fail(module.source, symbol.line, "duplicate import '" + symbol.name + "'");
@@ -304,16 +181,18 @@ LinkedProgram link(std::vector<Module> modules) {
                     const auto& spelling = ref.symbol;
                     if (spelling == "int") {
                         instruction.exception_filter.kind = ExceptionKind::Integer;
+                    } else if (spelling == "fault") {
+                        instruction.exception_filter.kind = ExceptionKind::Fault;
                     } else if (spelling == "array") {
                         instruction.exception_filter.kind = ExceptionKind::Array;
                     } else if (spelling.ends_with("[]")) {
                         instruction.exception_filter = {ExceptionKind::TypedArray,
-                            link_array_element(module, instruction, spelling.substr(0, spelling.size() - 2),
+                            link_array_element(module, functions[index].source, instruction, spelling.substr(0, spelling.size() - 2),
                                                class_indices, array_indices, array_elements, exported_types)};
                     } else if (spelling != "any") {
                         const auto type = class_indices.find(qualified_name(module, spelling));
                         if (type == class_indices.end()) {
-                            fail(module.source, instruction.line, "undefined exception type '" + spelling + "'");
+                            fail(functions[index].source, instruction.line, "undefined exception type '" + spelling + "'");
                         }
                         instruction.exception_filter = {ExceptionKind::Object, type->second.id};
                     }
@@ -323,7 +202,7 @@ LinkedProgram link(std::vector<Module> modules) {
                     const auto& table = qualified(ref.symbol) ? imports : local_indices[module_id];
                     const auto target = table.find(ref.symbol);
                     if (target == table.end()) {
-                        fail(module.source, instruction.line, "undefined function '" + ref.symbol + "'");
+                        fail(functions[index].source, instruction.line, "undefined function '" + ref.symbol + "'");
                     }
                     instruction.operand = static_cast<Word>(target->second);
                     continue;
@@ -333,14 +212,14 @@ LinkedProgram link(std::vector<Module> modules) {
                     const auto global = globals.find(name);
                     if (global == globals.end()
                         || (!name.starts_with(module.name + ".") && !exported_globals.contains(name))) {
-                        fail(module.source, instruction.line, "undefined global '" + ref.symbol + "'");
+                        fail(functions[index].source, instruction.line, "undefined global '" + ref.symbol + "'");
                     }
                     instruction.operand = static_cast<Word>(global->second);
                     continue;
                 }
                 if (instruction.opcode == Opcode::AllocTypedArray || instruction.opcode == Opcode::CheckTypedArray
                     || instruction.opcode == Opcode::IsTypedArray) {
-                    instruction.operand = static_cast<Word>(link_array_element(module, instruction, ref.symbol,
+                    instruction.operand = static_cast<Word>(link_array_element(module, functions[index].source, instruction, ref.symbol,
                                                                              class_indices, array_indices, array_elements, exported_types));
                     continue;
                 }
@@ -354,16 +233,16 @@ LinkedProgram link(std::vector<Module> modules) {
                 if (type == class_indices.end()
                     || (!type_check && class_declarations[type->second.id].module.name != module.name
                         && !exported_types.contains(name))) {
-                    fail(module.source, instruction.line, "undefined class '" + class_name + "'");
+                    fail(functions[index].source, instruction.line, "undefined class '" + class_name + "'");
                 }
                 auto& members = type->second;
                 if (instruction.opcode == Opcode::New || instruction.opcode == Opcode::Is
                     || instruction.opcode == Opcode::Cast) {
                     if (instruction.opcode == Opcode::New && classes[members.id].interface_type) {
-                        fail(module.source, instruction.line, "cannot instantiate an interface");
+                        fail(functions[index].source, instruction.line, "cannot instantiate an interface");
                     }
                     if (instruction.opcode == Opcode::New && classes[members.id].abstract_type) {
-                        fail(module.source, instruction.line, "cannot instantiate an abstract class");
+                        fail(functions[index].source, instruction.line, "cannot instantiate an abstract class");
                     }
                     instruction.operand = static_cast<Word>(members.id);
                     continue;
@@ -374,7 +253,7 @@ LinkedProgram link(std::vector<Module> modules) {
                 const auto member = names.find(ref.symbol.substr(dot + 1));
                 if (member == names.end()) {
                     const auto kind = invoke ? "method" : "field";
-                    fail(module.source, instruction.line, std::string("undefined ") + kind + " '" + ref.symbol + "'");
+                    fail(functions[index].source, instruction.line, std::string("undefined ") + kind + " '" + ref.symbol + "'");
                 }
                 auto& resolved = member->second;
                 if (!resolved.reference) {

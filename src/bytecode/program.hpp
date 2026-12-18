@@ -17,16 +17,16 @@ namespace svm {
 using Word = std::int64_t;
 
 enum class Opcode {
-    Push, Load, Store, Drop,
+    Push, PushFault, Load, Store, Drop,
     Add, Sub, Mul, Div, Mod,
     Eq, Ne, Lt, Le, Gt, Ge,
     Jmp, Jz, Read, Write, Halt,
     Call, Invoke, Ret, Alloc, New, GetField, PutField, Is, Cast, Gload, Gstore,
-    IsInt, CheckInt, CheckArray, AllocTypedArray, CheckTypedArray, IsArray, IsTypedArray,
+    IsInt, IsFault, CheckFault, CheckInt, CheckArray, AllocTypedArray, CheckTypedArray, IsArray, IsTypedArray,
     Free, Hload, Hstore, Hlen, Try, Endtry, Throw,
 };
 
-enum class ExceptionKind { Any, Integer, Object, Array, TypedArray };
+enum class ExceptionKind { Any, Integer, Fault, Object, Array, TypedArray };
 
 struct ExceptionFilter {
     ExceptionKind kind = ExceptionKind::Any;
@@ -75,6 +75,7 @@ struct Class {
     bool interface_type = false;
     bool abstract_type = false;
     std::vector<std::size_t> interfaces;
+    std::string display_name = {};
 };
 
 struct FieldRef {
@@ -87,7 +88,7 @@ struct MethodRef {
     std::size_t slot;
 };
 
-enum class ElementKind { Integer, Object, Array, TypedArray };
+enum class ElementKind { Integer, Fault, Object, Array, TypedArray };
 
 struct ArrayElement {
     ElementKind kind;

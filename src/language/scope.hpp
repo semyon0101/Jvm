@@ -6,7 +6,7 @@ namespace svm::language {
 
 struct Local {
     std::size_t index;
-    std::string type;
+    TypeId type;
     bool check_on_read = false;
 };
 
@@ -18,7 +18,8 @@ public:
     void close() { scopes_.pop_back(); }
     std::size_t local_count() const { return local_count_; }
 
-    Local declare(const Token& name, std::string type, bool check_on_read);
+    std::size_t temporary(const Token& token) { return allocate(token); }
+    Local declare(const Token& name, TypeId type, bool check_on_read);
     const Local* find(const std::string& name) const;
 
 private:
